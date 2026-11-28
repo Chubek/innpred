@@ -14,7 +14,7 @@ Run with `python3 -m innpred --profile /path/to/profile.toml`. The CLI reads `.e
 | `[forecast]` | `nights`, default party size `guests`, optional `guest_counts` with exactly one entry per night, optional `start_date` (TOML date such as `2030-06-14`). Omit `start_date` for a rolling horizon. |
 | `[schedule]` | `interval_seconds` (normally 3600) and `poll_seconds` (typically 5). |
 | `[paths]` | `occupancy_file` or trusted `logistics_script`; `output_file`, `model_file`, `audit_file`, and `blotter_dir` for operational data. |
-| `[model]` | `history_file`, `l2` (ridge regularization), and `min_training_rows`. Omitting history selects the prior fallback. |
+| `[model]` | `history_file`, `l2` (ridge regularization), and `min_training_rows`. Omitting history selects the prior fallback. Add explicit `decision_date` (or `observed_at`/`retrieved_at`) to history rows to enable decision-date temporal validation; rows without valid provenance can still train but are not validated. |
 | `[triggers]` | `reservations`, `occupied_rooms`, `empty_rooms`: absolute changes that trigger a cycle. `0` disables that field, not polling or scheduled cycles. |
 
 See [the offline profile](../examples/profile-offline.toml) for a pinned file-feed run and [the live template](../examples/profile.toml) for Booking.com settings. Store forecast/model/audit JSON outside `/dev/shm` if it must survive reboot. Use writable, instance-specific paths and restrict permissions on the profile and input data.

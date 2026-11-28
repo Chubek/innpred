@@ -1,6 +1,7 @@
 """Ridge fitting, model fallbacks, forecasting and missing-night imputation."""
 from __future__ import annotations
 
+import json
 import math
 from datetime import date, timedelta
 from pathlib import Path
@@ -9,7 +10,8 @@ import pytest
 
 from innpred.config import load
 from innpred.forecast import (
-    FEATURE_NAMES, PRIOR_WEIGHTS, build_features, build_model, fit_ridge, forecast_trace,
+    FEATURE_NAMES, MAX_MULTIPLIER, PRIOR_WEIGHTS, build_features, build_model, fit_ridge,
+    forecast_trace, history_rows,
 )
 
 from conftest import write_json, write_profile
@@ -37,7 +39,9 @@ def _history(tmp_path: Path, rows: int = 12) -> Path:
     for index in range(rows):
         median = 100.0 + index * 3.0
         records.append({
-            "date": (start + timedelta(days=index)).isoformat(), "currency": "USD",
+            "date": (start + timedelta(days=index)).isoformat(),
+            "decision_date": (start + timedelta(days=index)).isoformat(), "offset": 0,
+            "currency": "USD",
             "market_median": median, "actual_price": median * (1.0 + 0.01 * (index % 3 - 1)),
             "guests": 2, "reservations": 10 + index, "occupied_rooms": 15 + index,
             "empty_rooms": 10 - index % 5, "count": 3, "spread": 10.0, "mean_distance_km": 1.0,
@@ -111,7 +115,9 @@ def test_ridge_model_fit_and_forecast(tmp_path: Path):
     assert len(model["weights"]) == len(FEATURE_NAMES)
     assert model["l2"] == 0.5
     assert model["validation"]["method"] == "temporal_holdout"
-    assert model["quality"] == "temporally_validated"
+    assert model["validation"]["split_field"] == "decision_date"
+    assert model["quality"] == "validated_no_baseline_gain"
+    assert model["baseline_gain"]["mae_delta"] < 0
     forecast = forecast_trace(market, occupancy, [2, 2, 3], model, config)
     assert forecast["status"] == "ok"
     assert forecast["method"] == "ridge"
@@ -120,6 +126,179 @@ def test_ridge_model_fit_and_forecast(tmp_path: Path):
     for row in forecast["trace"]:
         assert row["price"] and row["lower"] <= row["price"] <= row["upper"]
         assert row["quality"] in {"observed", "sparse", "imputed"}
+    assert forecast["quality"]["validation_status"] == "ok"
+
+
+def test_history_rows_order_by_decision_date_then_stay_date(tmp_path: Path):
+    records = []
+    for index, (decision, stay) in enumerate((
+        ("2025-02-01", "2025-06-01"),
+        ("2025-01-01", "2025-07-01"),
+        ("2025-01-15", "2025-08-01"),
+    )):
+        features = [1.0] * len(FEATURE_NAMES)
+        features[1] = float(index)
+        records.append({"date": stay, "decision_date": decision, "currency": "USD",
+                        "market_median": 100.0, "actual_price": 101.0, "features": features})
+    config = load(_profile(tmp_path))
+    rows, targets = history_rows({"rows": records}, {}, {}, [], config)
+    assert [row[1] for row in rows] == [1.0, 2.0, 0.0]
+    assert len(targets) == 3
+
+
+def test_validation_splits_on_decision_date_not_stay_date(tmp_path: Path):
+    start = date(2025, 1, 1)
+    records = []
+    for index in range(12):
+        stay = date(2025, 12, 31) - timedelta(days=index)
+        median = 100.0 + index
+        records.append({
+            "date": stay.isoformat(),
+            "decision_date": (start + timedelta(days=index)).isoformat(),
+            "currency": "USD", "market_median": median, "actual_price": median * 1.02,
+            "features": [1.0, 0.2, 0.1, 0.2, 0.1, 0.0, 0.0, 0.3, 0.1, 0.2],
+        })
+    history = write_json(tmp_path / "history.json", {"rows": records})
+    config = load(_profile(tmp_path, history=history, min_rows=8))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    validation = model["validation"]
+    assert validation["split_field"] == "decision_date"
+    assert validation["start_date"] == "2025-01-11"
+    assert validation["boundary_decision_date"] == "2025-01-11"
+    assert validation["training_decision_date_max"] == "2025-01-10"
+    # Stay dates descend, so these held stays are not the latest stay dates.
+    assert validation["held_stay_date_min"] == "2025-12-20"
+    assert validation["held_stay_date_max"] == "2025-12-21"
+    assert validation["excluded_no_decision_date"] == 0
+    assert validation["excluded_invalid_decision_date"] == 0
+
+
+def test_invalid_decision_date_is_provenance_not_a_valid_date(tmp_path: Path):
+    history = _history(tmp_path)
+    payload = json.loads(history.read_text(encoding="utf-8"))
+    payload["rows"][0]["decision_date"] = "2025-01-01junk"
+    write_json(history, payload)
+    config = load(_profile(tmp_path, history=history, min_rows=8))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    assert model["training_rows"] == 12
+    assert model["provenance"]["invalid_decision_date"] == 1
+    assert model["validation"]["excluded_invalid_decision_date"] == 1
+    assert model["validation"]["excluded_no_decision_date"] == 0
+
+
+def test_decision_after_stay_is_not_validation_eligible(tmp_path: Path):
+    history = _history(tmp_path)
+    payload = json.loads(history.read_text(encoding="utf-8"))
+    payload["rows"][0]["decision_date"] = "2025-07-01"  # stay date is 2025-06-01
+    write_json(history, payload)
+    config = load(_profile(tmp_path, history=history, min_rows=8))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    assert model["training_rows"] == 12
+    assert model["provenance"]["decision_after_stay"] == 1
+    assert model["validation"]["excluded_decision_after_stay"] == 1
+    assert model["validation"]["excluded_no_decision_date"] == 0
+
+
+def test_validation_requires_explicit_decision_dates(tmp_path: Path):
+    history = _history(tmp_path)
+    payload = json.loads(history.read_text(encoding="utf-8"))
+    for row in payload["rows"]:
+        row.pop("decision_date", None)
+    write_json(history, payload)
+    config = load(_profile(tmp_path, history=history, min_rows=8))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    assert model["method"] == "ridge"
+    assert model["training_rows"] == 12
+    assert model["validation"] is None
+    assert model["validation_status"] == "unavailable"
+    assert model["validation_reason"] == "no_decision_dates"
+    assert model["quality"] == "unvalidated"
+    assert model["provenance"]["no_decision_date"] == 12
+
+
+def test_validation_reports_clamp_aware_and_baseline_errors(tmp_path: Path):
+    features = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    start = date(2025, 1, 1)
+    records = []
+    for index in range(12):
+        day = (start + timedelta(days=index)).isoformat()
+        records.append({
+            "date": day, "decision_date": day, "currency": "USD",
+            "market_median": 100.0, "actual_price": 100.0 * math.exp(1.0),
+            "features": features,
+        })
+    history = write_json(tmp_path / "history.json", {"rows": records})
+    config = load(_profile(tmp_path, history=history, min_rows=8, l2=0.1))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    validation = model["validation"]
+    assert validation["clamp_rate"] == 1.0
+    assert validation["clamped_rows"] == 2
+    assert validation["mae_log_ratio"] == pytest.approx(1.0 - math.log(MAX_MULTIPLIER), abs=1e-6)
+    assert validation["unclamped_mae_log_ratio"] < validation["mae_log_ratio"]
+    assert validation["baseline_mae_log_ratio"] == pytest.approx(1.0, abs=1e-9)
+    assert validation["mae_log_ratio"] < validation["baseline_mae_log_ratio"]
+    assert validation["model"]["mae_log_ratio"] == validation["mae_log_ratio"]
+    assert validation["baseline"]["mae_log_ratio"] == validation["baseline_mae_log_ratio"]
+    assert model["quality"] == "temporally_validated"
+    assert model["baseline_gain"]["mae_delta"] > 0
+
+
+def test_history_exclusions_are_counted(tmp_path: Path):
+    valid = {"date": "2025-01-01", "decision_date": "2025-01-01", "currency": "USD",
+             "market_median": 100.0, "actual_price": 101.0,
+             "features": [1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+    rows = [
+        valid,
+        {"date": "2025-01-02", "decision_date": "2025-01-02", "currency": "USD",
+         "market_median": 100.0},
+        {"date": "2025-01-03", "decision_date": "2025-01-03", "currency": "USD",
+         "actual_price": 100.0},
+        {**valid, "date": "2025-01-04", "decision_date": "2025-01-04", "imputed": True},
+        {**valid, "date": "2025-01-05", "decision_date": "2025-01-05", "currency": "EUR"},
+        {**valid, "date": "not-a-date", "decision_date": "2025-01-06"},
+        {**valid, "date": "2025-01-07", "decision_date": "2025-01-07", "features": [1.0]},
+        "not-an-object",
+    ]
+    history = write_json(tmp_path / "history.json", {"rows": rows})
+    config = load(_profile(tmp_path, history=history, min_rows=1))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    assert model["history_rows"] == 8
+    assert model["training_rows"] == 1
+    assert model["exclusions"] == {
+        "not_an_object": 1, "missing_actual_price": 1, "missing_market_median": 1,
+        "imputed_observation": 1, "currency_mismatch": 1, "invalid_stay_date": 1,
+        "invalid_feature_vector": 1,
+    }
+    assert model["validation_reason"] == "insufficient_decision_dates"
+
+
+def test_validation_failure_reasons_are_explicit(tmp_path: Path):
+    start = date(2025, 1, 1)
+    shared = []
+    for index in range(12):
+        day = (start + timedelta(days=index)).isoformat()
+        shared.append({"date": day, "decision_date": "2025-01-01", "currency": "USD",
+                       "market_median": 100.0 + index, "actual_price": 102.0 + index,
+                       "features": [1.0, 0.1, 0.1, 0.2, 0.1, 0.0, 0.0, 0.3, 0.1, 0.2]})
+    history = write_json(tmp_path / "shared.json", {"rows": shared})
+    config = load(_profile(tmp_path / "shared", history=history, min_rows=8))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    assert model["method"] == "ridge"
+    assert model["validation"] is None
+    assert model["validation_reason"] == "shared_decision_boundary"
+
+    mixed = [dict(row) for row in shared]
+    for index, row in enumerate(mixed):
+        row["decision_date"] = (start + timedelta(days=index)).isoformat()
+        if index >= 8:
+            row.pop("decision_date", None)
+    history = write_json(tmp_path / "mixed.json", {"rows": mixed})
+    config = load(_profile(tmp_path / "mixed", history=history, min_rows=8))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    assert model["method"] == "ridge"
+    assert model["training_rows"] == 12
+    assert model["validation"] is None
+    assert model["validation_reason"] == "insufficient_training_rows"
 
 
 def test_missing_night_imputation_and_no_data(tmp_path: Path):

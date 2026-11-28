@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from datetime import date
-from statistics import mean
 from sys import float_info
 
 from .config import Config
@@ -17,6 +17,9 @@ FEATURE_NAMES: tuple[str, ...] = (
 PRIOR_WEIGHTS: tuple[float, ...] = (0.0, 0.16, 0.10, -0.03, 0.05, 0.04, 0.0, 0.0, 0.0, 0.0)
 MIN_MULTIPLIER = 0.65
 MAX_MULTIPLIER = 1.60
+_VALIDATION_HOLD_FRACTION = 5
+_VALIDATION_MIN_HELD = 2
+_DECISION_KEYS = ("decision_date", "observed_at", "retrieved_at")
 CAVEAT = (
     "Estimates are conditional on the available comparable offers and supplied history. "
     "Bands are indicative, not calibrated prediction intervals; prices are not quotes."
@@ -47,6 +50,43 @@ def _number(value: object) -> float:
     if result is None:
         raise ValueError("expected a finite number")
     return result
+
+
+def _decision_day(row: dict) -> tuple[date | None, str | None]:
+    """Read explicit decision-time provenance; never infer it from the stay date."""
+    for key in _DECISION_KEYS:
+        value = row.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if isinstance(value, str):
+            text = value.strip()
+            if len(text) >= 10:
+                try:
+                    day = date.fromisoformat(text[:10])
+                except ValueError:
+                    pass
+                else:
+                    if len(text) == 10 or text[10] in "Tt ":
+                        return day, None
+        return None, "invalid_decision_date"
+    return None, "no_decision_date"
+
+
+@dataclass(frozen=True)
+class _Sample:
+    decision: date | None
+    stay: date | None
+    features: list[float]
+    target: float
+    baseline: float
+
+
+@dataclass(frozen=True)
+class _HistorySamples:
+    samples: list[_Sample]
+    exclusions: dict[str, int]
+    provenance: dict[str, int]
+    rows_read: int
 
 
 def _ridge_inputs(
@@ -200,27 +240,57 @@ def build_features(
 
 def _history_samples(
     history: object, currency: str | None, config: Config,
-) -> list[tuple[date | None, list[float], float]]:
+) -> _HistorySamples:
+    """Parse history, counting the first reason each unusable row is excluded.
+
+    Missing or invalid decision dates do not invalidate a training row, but that row
+    is not eligible for the decision-date holdout. Decision dates are never inferred
+    from stay dates because that would reintroduce look-ahead leakage.
+    """
     records = history.get("rows", []) if isinstance(history, dict) else history
     if not isinstance(records, list):
         raise ValueError("history must be an array or an object containing a rows array")
     default_currency = history.get("currency") if isinstance(history, dict) else None
-    result = []
+    result: list[_Sample] = []
+    exclusions: dict[str, int] = {}
+    provenance = {"no_decision_date": 0, "invalid_decision_date": 0,
+                  "decision_after_stay": 0}
+
+    def exclude(reason: str) -> None:
+        exclusions[reason] = exclusions.get(reason, 0) + 1
+
     for row in records:
         if not isinstance(row, dict):
+            exclude("not_an_object")
             continue
+        decision, decision_reason = _decision_day(row)
+        if decision_reason is not None:
+            provenance[decision_reason] += 1
         nested_market = row.get("market_night", row.get("market"))
         archival_market = nested_market if isinstance(nested_market, dict) else {}
+        if row.get("imputed") or archival_market.get("imputed"):
+            exclude("imputed_observation")
+            continue
         baseline = _positive(row.get("market_median", archival_market.get("median")))
+        if baseline is None:
+            exclude("missing_market_median")
+            continue
         actual = _positive(row.get("actual_price"))
+        if actual is None:
+            exclude("missing_actual_price")
+            continue
         row_currency = row.get("currency") or archival_market.get("currency") or default_currency
-        if (baseline is None or actual is None or row.get("imputed") or archival_market.get("imputed")
-                or (currency and row_currency and row_currency != currency)):
+        if currency and row_currency and row_currency != currency:
+            exclude("currency_mismatch")
             continue
         raw_date = row.get("date", archival_market.get("date"))
         day = _day(raw_date)
         if raw_date is not None and day is None:
+            exclude("invalid_stay_date")
             continue
+        if decision is not None and day is not None and decision > day:
+            provenance["decision_after_stay"] += 1
+            decision = None
         features = row.get("features")
         if features is None:
             state = row.get("occupancy", row)
@@ -232,26 +302,36 @@ def _history_samples(
             features = build_features(market_night, state if isinstance(state, dict) else {},
                                       guests, offset, config.radius_km)
         if not isinstance(features, (list, tuple)) or len(features) != len(FEATURE_NAMES):
+            exclude("invalid_feature_vector")
             continue
         try:
             vector = [_number(value) for value in features]
         except ValueError:
+            exclude("invalid_feature_vector")
             continue
-        result.append((day, vector, math.log(actual) - math.log(baseline)))
-    return sorted(result, key=lambda sample: (sample[0] is None, sample[0] or date.min))
+        target = math.log(actual) - math.log(baseline)
+        if not math.isfinite(target):
+            exclude("non_finite_target")
+            continue
+        result.append(_Sample(decision, day, vector, target, baseline))
+    result.sort(key=lambda sample: (sample.decision is None, sample.decision or date.min,
+                                    sample.stay is None, sample.stay or date.min))
+    return _HistorySamples(result, exclusions, provenance, len(records))
 
 
 def history_rows(
     history: object, market: dict, occupancy: dict, guest_counts: list[int], config: Config,
 ) -> tuple[list[list[float]], list[float]]:
-    """Return chronological archival feature rows and log(actual/median) targets.
+    """Return archival feature rows and log(actual/median) targets.
 
-    History is a list or {"rows": [...]}. Rows carry actual_price and market_median,
-    optionally date, currency, guests, offset, archival market/occupancy fields or
+    Rows are ordered by explicit decision_date/observed_at/retrieved_at when present,
+    then by stay date, so the matrix does not imply stay-date chronology. History is a
+    list or {"rows": [...]}. Rows carry actual_price and market_median, optionally
+    decision_date, date, currency, guests, offset, archival market/occupancy fields or
     a full feature vector. Current occupancy and offers are never backfilled into history.
     """
     samples = _history_samples(history, _currency(market, config), config)
-    return [row for _, row, _ in samples], [target for _, _, target in samples]
+    return [sample.features for sample in samples.samples], [sample.target for sample in samples.samples]
 
 
 def _currency(market: dict, config: Config) -> str | None:
@@ -266,31 +346,98 @@ def _currency(market: dict, config: Config) -> str | None:
     return next(iter(tags)) if len(tags) == 1 else None
 
 
+def _validation_metrics(values: list[float]) -> tuple[float, float]:
+    if not values:
+        raise ValueError("validation requires at least one held row")
+    if any(not math.isfinite(value) for value in values):
+        raise ValueError("validation scores overflowed")
+    try:
+        mae = math.fsum(abs(value) for value in values) / len(values)
+        divisor = math.sqrt(len(values))
+        rmse = math.hypot(*(value / divisor for value in values))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("validation error overflowed") from exc
+    if not math.isfinite(mae) or not math.isfinite(rmse):
+        raise ValueError("validation error overflowed")
+    return mae, rmse
+
+
 def _holdout(
-    samples: list[tuple[date | None, list[float], float]], minimum: int, l2: float,
-) -> dict | None:
-    dated = [sample for sample in samples if sample[0] is not None]
-    held_rows = max(2, len(dated) // 5)
+    samples: list[_Sample], minimum: int, l2: float,
+) -> tuple[dict | None, str | None]:
+    """Evaluate on newer decision dates and return an explicit reason when unavailable.
+
+    Primary errors are clamp-aware because production output is clamped. Unclamped
+    errors and the market-median baseline are reported separately for comparison.
+    """
+    dated = [sample for sample in samples if sample.decision is not None]
+    if not dated:
+        return None, "no_decision_dates"
+    if len(dated) < _VALIDATION_MIN_HELD + 1:
+        return None, "insufficient_decision_dates"
+    held_rows = max(_VALIDATION_MIN_HELD, len(dated) // _VALIDATION_HOLD_FRACTION)
+    if len(dated) - held_rows < minimum:
+        return None, "insufficient_training_rows"
     split = len(dated) - held_rows
-    if split < minimum:
-        return None
-    boundary = dated[split][0]
-    while split > 0 and dated[split - 1][0] == boundary:
+    boundary = dated[split].decision
+    while split > 0 and dated[split - 1].decision == boundary:
         split -= 1
     if split < minimum:
-        return None
+        return None, "shared_decision_boundary"
     fit, held = dated[:split], dated[split:]
-    weights = fit_ridge([x for _, x, _ in fit], [y for _, _, y in fit], l2)
-    errors = [_dot(x, weights) - y for _, x, y in held]
-    if any(not math.isfinite(error) for error in errors):
-        raise ValueError("validation scores overflowed")
-    divisor = math.sqrt(len(errors))
-    rmse = math.hypot(*(error / divisor for error in errors))
-    if not math.isfinite(rmse):
-        raise ValueError("validation error overflowed")
-    return {"method": "temporal_holdout", "training_rows": len(fit), "rows": len(held),
-            "start_date": boundary.isoformat(), "mae_log_ratio": mean(abs(v) for v in errors),
-            "rmse_log_ratio": rmse}
+    weights = fit_ridge([sample.features for sample in fit],
+                        [sample.target for sample in fit], l2)
+    low, high = math.log(MIN_MULTIPLIER), math.log(MAX_MULTIPLIER)
+    clamped_errors: list[float] = []
+    unclamped_errors: list[float] = []
+    baseline_errors: list[float] = []
+    clamped_rows = 0
+    for sample in held:
+        score = _dot(sample.features, weights)
+        if not math.isfinite(score):
+            raise ValueError("validation scores overflowed")
+        if score <= low:
+            ratio, clamped = low, True
+        elif score >= high:
+            ratio, clamped = high, True
+        else:
+            ratio, clamped = score, False
+        clamped_rows += int(clamped)
+        clamped_errors.append(ratio - sample.target)
+        unclamped_errors.append(score - sample.target)
+        # The market-median baseline is a multiplier of one (log ratio zero).
+        baseline_errors.append(-sample.target)
+    model_mae, model_rmse = _validation_metrics(clamped_errors)
+    raw_mae, raw_rmse = _validation_metrics(unclamped_errors)
+    baseline_mae, baseline_rmse = _validation_metrics(baseline_errors)
+    stay_dates = [sample.stay for sample in held if sample.stay is not None]
+    decision_dates = [sample.decision for sample in dated if sample.decision is not None]
+    validation = {
+        "method": "temporal_holdout",
+        "split_field": "decision_date",
+        "status": "ok",
+        "training_rows": len(fit),
+        "rows": len(held),
+        "start_date": boundary.isoformat(),
+        "boundary_decision_date": boundary.isoformat(),
+        "training_decision_date_max": fit[-1].decision.isoformat(),
+        "decision_date_min": min(decision_dates).isoformat(),
+        "decision_date_max": max(decision_dates).isoformat(),
+        "held_stay_date_min": min(stay_dates).isoformat() if stay_dates else None,
+        "held_stay_date_max": max(stay_dates).isoformat() if stay_dates else None,
+        "mae_log_ratio": model_mae,
+        "rmse_log_ratio": model_rmse,
+        "unclamped_mae_log_ratio": raw_mae,
+        "unclamped_rmse_log_ratio": raw_rmse,
+        "baseline_mae_log_ratio": baseline_mae,
+        "baseline_rmse_log_ratio": baseline_rmse,
+        "clamped_rows": clamped_rows,
+        "clamp_rate": clamped_rows / len(held),
+        "model": {"mae_log_ratio": model_mae, "rmse_log_ratio": model_rmse,
+                  "unclamped_mae_log_ratio": raw_mae, "unclamped_rmse_log_ratio": raw_rmse},
+        "baseline": {"mae_log_ratio": baseline_mae, "rmse_log_ratio": baseline_rmse},
+    }
+    return validation, None
 
 
 def build_model(
@@ -301,38 +448,57 @@ def build_model(
     minimum = getattr(config, "min_training_rows", 8)
     history_file = getattr(config, "history_file", None)
     model = {"method": "weighted_prior", "feature_names": list(FEATURE_NAMES),
-             "weights": list(PRIOR_WEIGHTS), "training_rows": 0, "l2": l2,
-             "min_training_rows": minimum, "validation": None, "fallback_reason": None,
+             "weights": list(PRIOR_WEIGHTS), "training_rows": 0, "history_rows": 0,
+             "l2": l2, "min_training_rows": minimum, "validation": None,
+             "validation_status": "unavailable", "validation_reason": None,
+             "exclusions": {}, "provenance": {}, "fallback_reason": None,
              "quality": "prior_only"}
     if history_file is None:
-        model["fallback_reason"] = "history_not_configured"
+        model.update(fallback_reason="history_not_configured",
+                     validation_reason="history_not_configured")
         return model
     try:
         with open(history_file, encoding="utf-8") as stream:
-            samples = _history_samples(json.load(stream), _currency(market, config), config)
+            history = _history_samples(json.load(stream), _currency(market, config), config)
     except (OSError, ValueError) as exc:
-        model.update(fallback_reason="history_unavailable", detail=str(exc))
+        model.update(fallback_reason="history_unavailable", validation_reason="history_unavailable",
+                     detail=str(exc))
         return model
-    model["training_rows"] = len(samples)
+    samples = history.samples
+    model.update(history_rows=history.rows_read, training_rows=len(samples),
+                 exclusions=history.exclusions, provenance=history.provenance)
     if len(samples) < minimum or not samples:
-        model["fallback_reason"] = "not_enough_valid_history"
+        model.update(fallback_reason="not_enough_valid_history",
+                     validation_reason="not_enough_valid_history")
         return model
     from . import native
 
     try:
-        weights = native.fit_ridge([x for _, x, _ in samples], [y for _, _, y in samples], l2)
+        weights = native.fit_ridge([sample.features for sample in samples],
+                                   [sample.target for sample in samples], l2)
     except ValueError as exc:
-        model.update(fallback_reason="ridge_fit_failed", detail=str(exc))
+        model.update(fallback_reason="ridge_fit_failed", validation_reason="ridge_fit_failed",
+                     detail=str(exc))
         return model
     model.update(method="ridge", weights=weights, quality="unvalidated",
                  numeric_backend="native" if native.available else "python")
     try:
-        validation = _holdout(samples, max(1, minimum), l2)
+        validation, reason = _holdout(samples, max(1, minimum), l2)
     except ValueError as exc:
-        model["validation_error"] = str(exc)
+        model.update(validation_error=str(exc), validation_reason="validation_failed")
     else:
         if validation is not None:
-            model.update(validation=validation, quality="temporally_validated")
+            validation["excluded_no_decision_date"] = history.provenance["no_decision_date"]
+            validation["excluded_invalid_decision_date"] = history.provenance["invalid_decision_date"]
+            validation["excluded_decision_after_stay"] = history.provenance["decision_after_stay"]
+            gain = {"mae_delta": validation["baseline_mae_log_ratio"] - validation["mae_log_ratio"],
+                    "rmse_delta": validation["baseline_rmse_log_ratio"] - validation["rmse_log_ratio"]}
+            quality = ("temporally_validated" if gain["mae_delta"] > 0 and gain["rmse_delta"] > 0
+                       else "validated_no_baseline_gain")
+            model.update(validation=validation, quality=quality, baseline_gain=gain,
+                         validation_status="ok", validation_reason=None)
+        else:
+            model["validation_reason"] = reason or "validation_unavailable"
     return model
 
 
@@ -353,7 +519,8 @@ def forecast_trace(
     observed = imputed_nights = missing = 0
     validation = model.get("validation") or {}
     rmse = _nonnegative(validation.get("rmse_log_ratio"))
-    validated = validation.get("method") == "temporal_holdout"
+    validated = (validation.get("method") == "temporal_holdout"
+                 and model.get("quality") == "temporally_validated")
     weights = model.get("weights", list(PRIOR_WEIGHTS))
     if len(weights) != len(FEATURE_NAMES):
         raise ValueError("model weights do not match FEATURE_NAMES")
@@ -398,13 +565,19 @@ def forecast_trace(
     result["trace"] = trace
     confidence = "none"
     if observed:
-        confidence = "moderate" if validated and rmse <= 0.2 and observed == len(horizon) and all(
-            row["comparable_count"] >= 3 for row in trace
-        ) else "low"
+        clamp_rate = _nonnegative(validation.get("clamp_rate"))
+        confidence = "moderate" if (validated and rmse <= 0.2 and clamp_rate <= 0.25
+                                    and observed == len(horizon)
+                                    and all(row["comparable_count"] >= 3 for row in trace)) else "low"
     result["quality"] = {"confidence": confidence, "observed_nights": observed,
                          "imputed_nights": imputed_nights, "missing_nights": missing,
                          "unpriced_dates": [row["date"] for row in trace if row["price"] is None],
-                         "validation": model.get("validation"), "market_status": market.get("status")}
+                         "validation": model.get("validation"),
+                         "validation_status": model.get("validation_status"),
+                         "validation_reason": model.get("validation_reason"),
+                         "model_quality": model.get("quality"),
+                         "baseline_gain": model.get("baseline_gain"),
+                         "market_status": market.get("status")}
     if not observed:
         result["reason"] = "no priced comparable offers in a single currency"
     elif missing:

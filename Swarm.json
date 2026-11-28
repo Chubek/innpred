@@ -33,5 +33,7 @@
     "plannerModel": "nous/deepseek/deepseek-v4.1-flash-1017",
     "workerModel": "nous/deepseek/deepseek-v4.1-flash-1017",
     "reviewModel": "nous/deepseek/deepseek-v4.1-flash-1017",
-    "childExtensions": []
+    "childExtensions": [
+        "/home/chubak-edsac/.pi/agent/npm/node_modules/pi-proxy-router/index.ts"
+    ]
 }

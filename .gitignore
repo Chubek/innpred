@@ -25,6 +25,11 @@ occupancy.json
 blotter.mmap
 blotter.lock
 refresh-state.json*
+events.jsonl*
+cycle-state.json*
+cycle-commit.json*
+*.pending.json
+*.stage.json
 
 # Run-time market caches and their SQLite journal files.
 *.sqlite3

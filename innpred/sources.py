@@ -7,7 +7,6 @@ from contextlib import contextmanager
 import re
 import sqlite3
 import subprocess
-import sys
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from string import Formatter
@@ -19,6 +18,7 @@ from .config import Config
 from .http import Fetch, PublicHTTP, booking_url
 from .parsers import (capacity, coordinates, distance_km, offers, positive_int,
                       property_type, records, stay_dates, type_key)
+from .provider import parse_timestamp
 from .util import horizon_dates, signature
 
 _OFFLINE = {"file", "script"}
@@ -95,12 +95,14 @@ def _read_feed(config: Config) -> dict:
         with config.provider_file.open(encoding="utf-8") as stream:
             result = json.load(stream, parse_constant=invalid_constant)
     else:
-        completed = subprocess.run([sys.executable, str(config.provider_script)], cwd=config.profile.parent,
-                                   capture_output=True, text=True, encoding="utf-8", timeout=config.timeout_seconds,
-                                   check=False)
-        if completed.returncode:
-            raise ValueError(f"trusted provider script failed (exit {completed.returncode})")
-        result = json.loads(completed.stdout, parse_constant=invalid_constant)
+        from .hooks import run_hook
+
+        stdout = run_hook(config.provider_script, cwd=config.profile.parent,
+                          timeout=config.timeout_seconds,
+                          writable_paths=getattr(config, "hook_writable_paths", ()),
+                          sandbox=getattr(config, "hook_sandbox", True),
+                          label="trusted provider script")
+        result = json.loads(stdout, parse_constant=invalid_constant)
     if not isinstance(result, dict):
         raise ValueError("authorized provider must return a JSON object")
     for name, expected in (("source", dict), ("properties", list), ("quotes", list), ("coverage", dict)):
@@ -529,8 +531,15 @@ def requested_stays(horizon: list[str], guest_counts: list[int], max_guests: int
 
 
 def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int]], currency: str | None,
-                     *, public: bool = False, retrieved_at: str = "") -> tuple[dict | None, str]:
-    """Check explicit stay dates, declared availability, party fit, price, and currency."""
+                     *, public: bool = False, retrieved_at: str = "",
+                     require_timestamp: bool = False, validated: bool = False) -> tuple[dict | None, str]:
+    """Check explicit stay dates, declared availability, party fit, price, and currency.
+
+    An ingestion stamp is never presented as a source observation.  A feed may
+    declare ``observed_at`` (or ``source_observed_at``); that value, rather than
+    the time InnPRED read the feed, governs freshness.  Public-page observations
+    are made by InnPRED itself at retrieval time.
+    """
     dates = stay_dates(raw)
     if not dates:
         return None, "missing_or_invalid_stay"
@@ -579,17 +588,53 @@ def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int
         if offer_id and offer_id not in {candidate["property_id"], _url_key(candidate["url"])}:
             return None, "identity_conflict"
     url = (_property_url(raw_url, candidate["url"]) or candidate["url"]) if public else (_string(raw_url) or candidate["url"])
+    if validated:
+        # Normalization re-validates a provider quote.  Only an explicit
+        # validated=True preserves the first pass's provenance; a raw feed
+        # cannot spoof it by declaring those fields itself.
+        declared = _string(raw.get("observed_at") or "") or None
+        source_stamp = _string(raw.get("retrieved_at")) or retrieved_at
+        source = raw.get("timestamp_source") or ("provider" if source_stamp else "innpred_ingestion")
+        observation = raw.get("timestamp_is_observation")
+        if type(observation) is not bool:
+            observation = bool(source_stamp)
+        ingested = _string(raw.get("ingested_at") or "") or retrieved_at or None
+    else:
+        declared = _string(raw.get("observed_at") or raw.get("source_observed_at"))
+        if declared:
+            try:
+                parse_timestamp(declared)
+            except ValueError:
+                return None, "invalid_source_timestamp"
+        source_stamp = declared or _string(raw.get("retrieved_at"))
+        if public and not source_stamp:
+            # InnPRED fetched and observed this page itself; ingestion is observation.
+            declared = source_stamp = retrieved_at
+            source = "innpred_retrieval"
+        elif declared:
+            source = "provider_observation"
+        elif source_stamp:
+            source = "provider"
+        elif require_timestamp:
+            return None, "missing_source_timestamp"
+        else:
+            source = "innpred_ingestion"
+            # The ingestion clock is retained for age checks, but explicitly
+            # marked as not being a source observation.
+            source_stamp = retrieved_at
+        observation = bool(source_stamp and not (source == "innpred_ingestion"))
+        ingested = retrieved_at or None
     quote = {"property_id": candidate["property_id"], "date": checkin, "checkin": checkin, "checkout": checkout,
              "currency": code, "price": price, "available": available, "max_guests": limit, "guests": party,
              "room_type": _string(raw.get("room_type", raw.get("roomType"))) or candidate.get("room_type", ""),
-             "url": url, "retrieved_at": _string(raw.get("retrieved_at")) or retrieved_at}
+             "url": url, "retrieved_at": source_stamp,
+             "observed_at": declared or None, "ingested_at": ingested or None,
+             "timestamp_source": source, "timestamp_is_observation": observation}
     for field in ("rate_plan", "refundable", "breakfast_included", "tax_included", "fees_included",
                   "mandatory_fees", "price_semantics", "provenance", "parser_version", "timestamp_source",
-                  "retrieved_at_source"):
+                  "retrieved_at_source", "observed_at", "ingested_at", "timestamp_is_observation"):
         if field in raw:
             quote[field] = raw[field]
-    if "timestamp_source" not in quote:
-        quote["timestamp_source"] = "provider" if _string(raw.get("retrieved_at")) else "innpred"
     return quote, ""
 
 
@@ -627,7 +672,9 @@ def _authorized_quotes(config: Config, discovery: dict, result: dict, stays: dic
             rejected["ambiguous_property_reference" if matches else "not_a_comparable_property"] += 1
             continue
         candidate = by_id[next(iter(matches))]
-        quote, reason = comparable_quote(raw, candidate, stays, currency_code(config.currency), retrieved_at=stamp)
+        quote, reason = comparable_quote(raw, candidate, stays, currency_code(config.currency),
+                                         retrieved_at=stamp,
+                                         require_timestamp=getattr(config, "require_quote_timestamp", False))
         if quote is None:
             rejected[reason] += 1
         else:

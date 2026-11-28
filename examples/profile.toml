@@ -30,8 +30,11 @@ currency = "USD"
 # browser_wait_until = "domcontentloaded"
 # browser_timeout_seconds = 15
 # browser_max_requests = 30
-# Browser blocks subordinate resources, including scripts; some pages cannot render.
+# By default the browser blocks subordinate resources, including scripts; some pages
+# cannot render. For an authorized page that needs its own scripts, uncomment:
+# browser_allow_scripts = true  # bounded first-party scripts/styles/fonts only.
 # Browser mode requires respect_robots = true and still stops on WAF/CAPTCHA challenges.
+# require_quote_timestamp = true  # Reject undated quotes in an authorized feed.
 
 [forecast]
 guests = 2
@@ -53,6 +56,15 @@ model_file = "model-live.json"
 blotter_dir = "/dev/shm/innpred"
 refresh_state_file = "refresh-state.json"
 market_cache_file = "market-cache-live.sqlite3"
+# Durable defaults, change only with instance-specific paths:
+# event_journal_file = "events.jsonl"
+# event_journal_max_bytes = 10485760
+# event_journal_files = 5
+# cycle_state_file = "cycle-state.json"
+# cycle_commit_file = "cycle-commit.json"
+# message_dedup_file = "message-dedup.sqlite3"
+# market_cache_retention_days = 90
+# hook_writable_paths = ["/srv/innpred/hook-cache"]
 
 [model]
 # history_file = "authorized-history.json"

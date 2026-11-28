@@ -71,6 +71,18 @@ class Config:
     browser_timeout_seconds: float = 15.0
     budget_strategy: str = "coverage_first"
     forecast_interval_seconds: int = 3600
+    # Durability, containment and provenance settings (set by load()).
+    event_journal_file: Path | None = None
+    event_journal_max_bytes: int = 10 * 1024 * 1024
+    event_journal_files: int = 5
+    cycle_state_file: Path | None = None
+    cycle_commit_file: Path | None = None
+    message_dedup_file: Path | None = None
+    market_cache_retention_days: int = 0
+    hook_sandbox: bool = True
+    hook_writable_paths: tuple[Path, ...] = ()
+    require_quote_timestamp: bool = False
+    browser_allow_scripts: bool = False
 
 
 def _text(value: object, key: str, *, allow_empty: bool = False) -> str:
@@ -164,6 +176,18 @@ def load(path: str | Path, *, once: bool = False) -> Config:
 
     def optional_path(value: object, key: str) -> Path | None:
         return None if value in (None, "") else relative(value, key)
+
+    def optional_bool(value: object, key: str) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be a boolean")
+        return value
+
+    def path_list(value: object, key: str) -> tuple[Path, ...]:
+        if value is None:
+            return ()
+        if not isinstance(value, list) or len(value) > 32 or any(not isinstance(item, str) or not item.strip() for item in value):
+            raise ValueError(f"{key} must be an array of at most 32 paths")
+        return tuple(relative(item, key) for item in value)
 
     provider = _text(source.get("provider", "booking_page"), "source.provider")
     if provider not in {"booking_page", "file", "script"}:
@@ -314,4 +338,24 @@ def load(path: str | Path, *, once: bool = False) -> Config:
         budget_strategy=budget_strategy,
         forecast_interval_seconds=_bounded_integer(schedule.get("forecast_interval_seconds", interval_seconds),
                                                     "schedule.forecast_interval_seconds", 1, 31536000),
+        event_journal_file=relative(paths.get("event_journal_file", "events.jsonl"),
+                                    "paths.event_journal_file"),
+        event_journal_max_bytes=_bounded_integer(paths.get("event_journal_max_bytes", 10 * 1024 * 1024),
+                                                 "paths.event_journal_max_bytes", 1024, 1073741824),
+        event_journal_files=_bounded_integer(paths.get("event_journal_files", 5),
+                                             "paths.event_journal_files", 1, 64),
+        cycle_state_file=relative(paths.get("cycle_state_file", "cycle-state.json"),
+                                  "paths.cycle_state_file"),
+        cycle_commit_file=relative(paths.get("cycle_commit_file", "cycle-commit.json"),
+                                   "paths.cycle_commit_file"),
+        message_dedup_file=relative(paths.get("message_dedup_file", "message-dedup.sqlite3"),
+                                    "paths.message_dedup_file"),
+        market_cache_retention_days=_bounded_integer(paths.get("market_cache_retention_days", 0),
+                                                     "paths.market_cache_retention_days", 0, 36500),
+        hook_sandbox=optional_bool(source.get("hook_sandbox", True), "source.hook_sandbox"),
+        hook_writable_paths=path_list(paths.get("hook_writable_paths"), "paths.hook_writable_paths"),
+        require_quote_timestamp=optional_bool(source.get("require_quote_timestamp", False),
+                                              "source.require_quote_timestamp"),
+        browser_allow_scripts=optional_bool(source.get("browser_allow_scripts", False),
+                                            "source.browser_allow_scripts"),
     )

@@ -178,16 +178,43 @@ class RefreshDecision:
 
 
 class RefreshGate:
-    """Reserve scrapes on a wall-clock epoch timeline shared by daemon/cron runs."""
+    """Reserve scrapes on a wall-clock epoch timeline shared by daemon/cron runs.
 
-    def __init__(self, path: Path, minimum_seconds: int, *, clock: Callable[[], float] = time.time):
+    Reservation history is kept in three places: the state file, the lock-file
+    marker (which survives deletion of the state file alone), and optionally a
+    caller-supplied durable archive.  A lost or corrupt primary state is not a
+    reason to scrape again early: recovered evidence still enforces the floor.
+    """
+
+    def __init__(self, path: Path, minimum_seconds: int, *, clock: Callable[[], float] = time.time,
+                 fallback_last_scrape: Callable[[], float | None] | None = None):
         if type(minimum_seconds) is not int or minimum_seconds < 1:
             raise ValueError("refresh minimum must be a positive integer")
         self.path = Path(path).expanduser().resolve()
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self.minimum = float(minimum_seconds)
         self.clock = clock
+        self.fallback_last_scrape = fallback_last_scrape
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._initial_state: str | None = None
+        self._marker_last: float | None = None
+        self._marker_cycle: str | None = None
+
+    @staticmethod
+    def _parse_marker(text: str) -> tuple[str | None, float | None, str | None]:
+        """Return (state_reason, reserved_at, cycle_id) from a lock marker."""
+        if text == "initialized\n" or text == "":
+            return None, None, None
+        parts = text.rstrip("\n").split(" ")
+        if len(parts) != 3 or parts[0] != "initialized" or not re.fullmatch(r"[A-Za-z0-9._:-]+", parts[2]):
+            return "state_error", None, None
+        try:
+            moment = float(parts[1])
+        except (ValueError, OverflowError):
+            return "state_error", None, None
+        if not math.isfinite(moment) or moment < 0:
+            return "state_error", None, None
+        return None, moment, parts[2]
 
     @contextmanager
     def _locked(self):
@@ -196,6 +223,7 @@ class RefreshGate:
             try:
                 lock.seek(0)
                 marker = lock.read()
+                reason, self._marker_last, self._marker_cycle = self._parse_marker(marker)
                 if marker == "":
                     # A fresh gate stays uninitialized until the first successful
                     # atomic reservation, so non-mutating due() is repeatable.
@@ -205,33 +233,49 @@ class RefreshGate:
                         lock.flush()
                         os.fsync(lock.fileno())
                 else:
-                    self._initial_state = None if marker == "initialized\n" else "state_error"
+                    self._initial_state = reason
                 yield lock
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
+    def _recovered(self, reason: str) -> tuple[dict, float | None, str | None, str]:
+        """Conservatively rebuild a lost state from independent evidence."""
+        if reason == "first_run":
+            return {}, None, None, reason
+        if self._marker_last is not None:
+            return {}, self._marker_last, self._marker_cycle, "recovered_state"
+        if self.fallback_last_scrape is not None:
+            try:
+                moment = self.fallback_last_scrape()
+            except (OSError, ValueError, TypeError):
+                moment = None
+            if isinstance(moment, (int, float)) and not isinstance(moment, bool) \
+                    and math.isfinite(moment) and moment >= 0:
+                return {}, float(moment), None, "recovered_state"
+        return {}, None, None, reason
+
     def _state(self) -> tuple[dict, float | None, str | None, str]:
         if self._initial_state == "state_error":
-            return {}, None, None, "state_error"
+            return self._recovered("state_error")
         try:
             data = read_json(self.path)
         except FileNotFoundError:
             # A persisted lock marker distinguishes loss of an established state
             # from the initial, not-yet-reserved first run.
-            return {}, None, None, self._initial_state or "missing_state"
+            return self._recovered(self._initial_state or "missing_state")
         except (ValueError, UnicodeError):
-            return {}, None, None, "invalid_state"
+            return self._recovered("invalid_state")
         except OSError:
-            return {}, None, None, "state_error"
+            return self._recovered("state_error")
         raw = data.get("last_scrape_at")
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            return data, None, None, "invalid_state"
+            return self._recovered("invalid_state")
         try:
             last = float(raw)
         except (OverflowError, ValueError):
-            return data, None, None, "invalid_state"
+            return self._recovered("invalid_state")
         if not math.isfinite(last) or last < 0:
-            return data, None, None, "invalid_state"
+            return self._recovered("invalid_state")
         cycle = data.get("cycle_id")
         if not isinstance(cycle, str) or not cycle:
             cycle = None
@@ -241,7 +285,7 @@ class RefreshGate:
                   claim_id: str | None, state_reason: str) -> RefreshDecision:
         if state_reason == "first_run":
             return RefreshDecision(True, 0.0, state_reason, last)
-        if state_reason != "ok" or last is None:
+        if state_reason not in {"ok", "recovered_state"} or last is None:
             return RefreshDecision(False, 0.0, state_reason, last)
         if last > now:
             return RefreshDecision(False, last - now + self.minimum, "clock_rollback", last)
@@ -249,7 +293,8 @@ class RefreshGate:
             return RefreshDecision(True, 0.0, "already_claimed", last)
         elapsed = now - last
         if elapsed >= self.minimum:
-            return RefreshDecision(True, 0.0, "due", last)
+            return RefreshDecision(True, 0.0,
+                                   "due" if state_reason == "ok" else "recovered_state", last)
         return RefreshDecision(False, self.minimum - elapsed, "cooldown", last)
 
     def _moment(self, now: float | None) -> float:
@@ -283,7 +328,8 @@ class RefreshGate:
                 # The lock is already held; update the same inode rather than
                 # replacing it, which would allow concurrent lock bypass.
                 marker.seek(0)
-                marker.write("initialized\n")
+                safe_cycle = cycle_id if re.fullmatch(r"[A-Za-z0-9._:-]+", cycle_id) else "-"
+                marker.write(f"initialized {moment!r} {safe_cycle}\n")
                 marker.truncate()
                 marker.flush()
                 os.fsync(marker.fileno())

@@ -9,8 +9,11 @@ import stat
 import struct
 import zlib
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+
+from .journal import EventJournal, redact
 
 _MAGIC = b"INNPRED\0"
 _VERSION = 1
@@ -20,20 +23,40 @@ _SLOT = struct.Struct("!QII")  # sequence, JSON length, CRC-32
 _MIN_PAYLOAD = b'{"truncated":true}'
 
 
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _encode(record: dict) -> bytes:
     return json.dumps(record, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
 class Blotter:
-    """Append fixed-size ring slots; read the newest valid records in order."""
+    """Append fixed-size ring slots; read the newest valid records in order.
 
-    def __init__(self, directory: Path, name: str = "blotter", slots: int = 256, slot_size: int = 4096) -> None:
+    When ``journal_path`` is supplied, each append is also written to a durable,
+    rotating JSONL history (see :class:`innpred.journal.EventJournal`).  The ring
+    remains the fast bounded window; the journal survives reboot and wraparound.
+    """
+
+    def __init__(self, directory: Path, name: str = "blotter", slots: int = 256, slot_size: int = 4096,
+                 *, journal_path: Path | None = None, journal_max_bytes: int = 0,
+                 journal_files: int = 0) -> None:
         if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name:
             raise ValueError("blotter name must be a single filename component")
         if type(slots) is not int or not 1 <= slots < 2**32:
             raise ValueError("invalid blotter slot count")
         if type(slot_size) is not int or not _SLOT.size + len(_MIN_PAYLOAD) <= slot_size < 2**32:
             raise ValueError("invalid blotter slot size")
+        self.journal: EventJournal | None = None
+        self.journal_errors = 0
+        if journal_path is not None:
+            options: dict = {}
+            if journal_max_bytes:
+                options["max_bytes"] = journal_max_bytes
+            if journal_files:
+                options["files"] = journal_files
+            self.journal = EventJournal(journal_path, **options)
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -116,14 +139,13 @@ class Blotter:
                 high = mid - 1
         return best
 
-    def append(self, record: dict) -> int:
-        """Append a record without modifying its input; return its sequence number."""
-        if not isinstance(record, dict):
-            raise TypeError("blotter record must be an object")
-        data = _encode(record)
+    def _write_ring(self, record: dict) -> int:
+        """Serialize one record into the next ring slot; return its sequence."""
+        clean = redact(record)
+        data = _encode(clean)
         capacity = self._slot_size - _SLOT.size
         if len(data) > capacity:
-            data = self._truncate(record, data, capacity)
+            data = self._truncate(clean, data, capacity)
         mapping = self._mapping()
         with self._locked(fcntl.LOCK_EX):
             seq = _SEQUENCE.unpack_from(mapping, _HEADER.size - _SEQUENCE.size)[0] + 1
@@ -134,6 +156,23 @@ class Blotter:
             mapping[offset : offset + self._slot_size] = slot
             _SEQUENCE.pack_into(mapping, _HEADER.size - _SEQUENCE.size, seq)
             return seq
+
+    def append(self, record: dict) -> int:
+        """Append a record without modifying its input; return its sequence number."""
+        if not isinstance(record, dict):
+            raise TypeError("blotter record must be an object")
+        seq = self._write_ring(record)
+        if self.journal is not None:
+            try:
+                self.journal.append({**record, "seq": seq})
+            except (OSError, ValueError, TypeError) as exc:
+                # A full or unwritable journal must not abort a forecast cycle,
+                # but the loss of durable history is itself visible in the ring.
+                self.journal_errors += 1
+                self._write_ring({"sender": "blotter", "event": "journal.write_failed",
+                                  "status": "error", "created_at": _now(),
+                                  "detail": {"error": str(exc)[:200], "seq": seq}})
+        return seq
 
     def read(self, limit: int = 100) -> list[dict]:
         """Read up to limit valid records, oldest first within that window."""

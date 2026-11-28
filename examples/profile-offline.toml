@@ -1,5 +1,6 @@
 # Fictional feed; fixed dates and guest counts intentionally match market.json.
-# Missing quote timestamps are stamped at ingestion, not evidence of an actual observation.
+# Missing quote timestamps are stamped at ingestion and explicitly marked as
+# non-observational; they are not evidence of an actual market observation.
 [source]
 provider = "file"
 provider_file = "market.json"
@@ -8,6 +9,8 @@ latitude = 40.7300
 longitude = -73.9900
 radius_km = 5.0
 currency = "USD"
+# require_quote_timestamp = true   # Reject undated quotes in a real feed.
+# hook_sandbox = false             # Only for a reviewed hook needing full access.
 
 [forecast]
 guests = 2
@@ -28,6 +31,12 @@ model_file = "model.json"
 blotter_dir = "/dev/shm/innpred-offline"
 refresh_state_file = "refresh-state.json"
 market_cache_file = "market-cache.sqlite3"
+# Durable state lives beside the outputs, outside /dev/shm:
+# event_journal_file = "events.jsonl"
+# cycle_state_file = "cycle-state.json"
+# cycle_commit_file = "cycle-commit.json"
+# message_dedup_file = "message-dedup.sqlite3"
+# market_cache_retention_days = 90   # 0 keeps all history.
 
 [model]
 history_file = "history.json"

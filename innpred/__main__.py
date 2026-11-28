@@ -25,6 +25,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--backtest", action="store_true", help="evaluate historical rates and print JSON")
     mode.add_argument("--once", action="store_true", help="run one audited cycle and exit")
+    mode.add_argument("--verify", action="store_true", help="check committed cycle outputs and print JSON")
+    mode.add_argument("--repair", action="store_true", help="restore committed cycle outputs and print JSON")
     args = parser.parse_args(argv)
     if not args.profile:
         parser.error("--profile is required when INNPRED_PROFILE is not set")
@@ -34,14 +36,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .forecast import backtest
 
             report = backtest(config)
-            print(json.dumps(report, indent=2, allow_nan=False))
-            return 0 if report["status"] == "ok" else 1
+        elif args.verify or args.repair:
+            from .commit import repair_cycle_commit, verify_cycle_commit
+
+            report = repair_cycle_commit(config) if args.repair else verify_cycle_commit(config)
+        else:
+            from .runtime import run
+
+            return run(config)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        # A repair with no commit record has nothing to restore; verification
+        # still treats a missing record as unverifiable.
+        complete = report["status"] == "ok" or (args.repair and report["status"] == "missing")
+        return 0 if complete else 1
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(2, f"innpred: {exc}\n")
-
-    from .runtime import run
-
-    return run(config)
+    return 0
 
 
 if __name__ == "__main__":

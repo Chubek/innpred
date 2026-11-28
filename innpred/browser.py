@@ -1,9 +1,12 @@
 """Optional, conservatively bounded Playwright transport for authorized pages.
 
-Only the initial document is allowed onto the network. Redirects are returned
-unfollowed to PublicHTTP, which checks each target's robots policy and budget.
-Subresources are blocked, so pages requiring external scripts may not render.
-This is a bandwidth/policy restriction, never a challenge bypass.
+Redirects are returned unfollowed to PublicHTTP, which checks each target's
+robots policy and budget.  By default only the initial document reaches the
+network; ``source.browser_allow_scripts = true`` additionally permits bounded
+first-party scripts, styles, fonts and same-host data requests so that pages
+requiring them can render.  Third-party, media, extra document and challenge
+requests remain blocked.  This is a bandwidth/policy restriction, never a
+challenge bypass.
 """
 from __future__ import annotations
 
@@ -16,7 +19,7 @@ from urllib.request import Request, build_opener
 
 from .config import Config
 from .http import (
-    BudgetExhaustedError, ChallengeError, FetchError, FetchResult,
+    HOSTS, BudgetExhaustedError, ChallengeError, FetchError, FetchResult,
     InvalidResponseError, PolicyError, TransientTransportError, _NoRedirect,
     booking_url, is_challenge, is_challenge_url,
 )
@@ -27,6 +30,8 @@ _PLAYWRIGHT_HINT = (
 )
 _REDIRECTS = {301, 302, 303, 307, 308}
 _LOGIN_PATHS = {"/login", "/signin", "/sign-in", "/account/sign-in"}
+# Subordinate resources that may be needed to render public page metadata.
+_RENDER_RESOURCES = frozenset({"script", "stylesheet", "font", "xhr", "fetch"})
 # Readiness is evidence that a representation is present, not extraction success.
 _READY = (
     'script[type="application/ld+json"], [data-testid="property-card"], '
@@ -52,6 +57,8 @@ class BrowserFetch:
         self._pages: list[Any] = []
         self.network_attempts = 0
         self.blocked_resources = 0
+        self.allowed_subresources = 0
+        self._document_url: str | None = None
         self.readiness = "not_started"
 
     def __enter__(self) -> "BrowserFetch":
@@ -137,8 +144,27 @@ class BrowserFetch:
             raise FetchError("embedded browser is not started")
         return self._navigate(url)
 
+    def _allow_subresource(self, request: Any) -> bool:
+        """Opt-in first-party rendering resources; never a navigation or challenge."""
+        if not getattr(self.config, "browser_allow_scripts", False):
+            return False
+        if request.resource_type not in _RENDER_RESOURCES or request.method.upper() != "GET":
+            return False
+        try:
+            checked = booking_url(request.url)
+        except (FetchError, ValueError):
+            return False
+        try:
+            target, document = urlsplit(checked), urlsplit(self._document_url or "")
+        except ValueError:
+            return False
+        return (target.hostname in HOSTS and target.hostname == document.hostname
+                and target.path.rstrip("/").casefold() not in _LOGIN_PATHS
+                and not is_challenge_url(checked))
+
     def _navigate(self, url: str) -> FetchResult:
-        self.network_attempts = self.blocked_resources = 0
+        self.network_attempts = self.blocked_resources = self.allowed_subresources = 0
+        self._document_url = url
         self.readiness = "not_started"
         max_attempts = getattr(self.config, "browser_max_requests", 30)
         timeout = min(self.config.timeout_seconds, getattr(self.config, "browser_timeout_seconds", 15.0))
@@ -158,8 +184,12 @@ class BrowserFetch:
                 route.abort()
                 return
             if request.resource_type != "document" or not request.is_navigation_request():
-                self.blocked_resources += 1
-                route.abort()
+                if self._allow_subresource(request):
+                    self.allowed_subresources += 1
+                    route.continue_()
+                else:
+                    self.blocked_resources += 1
+                    route.abort()
                 return
             # Chromium must not follow any redirect or perform a second navigation.
             if state["sent"] or request.url != url or request.method.upper() != "GET":
@@ -173,6 +203,9 @@ class BrowserFetch:
 
         def inspect(response: Any) -> None:
             request = response.request
+            if is_challenge_url(request.url):
+                state["error"] = ChallengeError("access challenge; further requests stopped")
+                return
             if request.resource_type != "document" or not request.is_navigation_request():
                 return
             if request.url != url:

@@ -82,7 +82,7 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
             continue
         if stats is not None:
             stats["observed"].add(ident)
-        quote, reason = comparable_quote(raw, candidate, stays, currency)
+        quote, reason = comparable_quote(raw, candidate, stays, currency, validated=True)
         if quote is None:
             rejected[reason] += 1
             if stats is not None:
@@ -111,7 +111,8 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
         # Preserve only source-declared rate characteristics; never infer them.
         for field in ("rate_plan", "refundable", "breakfast_included", "tax_included",
                       "mandatory_fees", "price_semantics", "provenance", "parser_version",
-                      "timestamp_source", "retrieved_at_source"):
+                      "timestamp_source", "retrieved_at_source", "observed_at", "ingested_at",
+                      "timestamp_is_observation"):
             if field in raw:
                 quote[field] = raw[field]
         quote["observation_version"] = OBSERVATION_VERSION

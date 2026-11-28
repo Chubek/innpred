@@ -28,7 +28,7 @@ SETTINGS = {
     "schedule": "interval_seconds poll_seconds forecast_interval_seconds refresh_interval_seconds",
     "model": "l2 min_training_rows",
     "triggers": "occupied_rooms empty_rooms reservations",
-    "source": "url search_url_template property_type latitude longitude radius_km currency max_guests search_pages max_pages max_requests request_delay_seconds timeout_seconds retry_attempts user_agent respect_robots fetch_mode browser_timeout_seconds browser_max_requests browser_wait_until robots_cache_seconds robots_timeout_seconds robots_max_bytes robots_max_redirects discovery_date_offsets budget_strategy registry_freshness_seconds observation_max_age_seconds",
+    "source": "url search_url_template property_type latitude longitude radius_km currency max_guests search_pages max_pages max_requests request_delay_seconds timeout_seconds retry_attempts user_agent respect_robots fetch_mode browser_timeout_seconds browser_max_requests browser_wait_until robots_cache_seconds robots_timeout_seconds robots_max_bytes robots_max_redirects discovery_date_offsets budget_strategy registry_freshness_seconds observation_max_age_seconds require_quote_timestamp hook_sandbox browser_allow_scripts",
 }
 TYPES = {str: "string", int: "integer", dict: "object", list: "array"}
 

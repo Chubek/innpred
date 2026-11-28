@@ -8,6 +8,15 @@ import re
 import tempfile
 from datetime import date, timedelta
 from pathlib import Path
+from uuid import uuid4
+
+
+def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def atomic_json(path: Path, data: dict) -> None:
@@ -23,13 +32,82 @@ def atomic_json(path: Path, data: dict) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        _fsync_dir(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def atomic_batch(updates: dict, manifest: Path) -> dict:
+    """Stage several JSON files, then commit them with one recoverable manifest.
+
+    Individual renames are not atomic as a group, but every staged file and the
+    manifest are durable before the first rename.  A crash is completed by
+    :func:`recover_batch` on the next run, so readers never have to guess which
+    generation of the outputs belongs together.
+    """
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("atomic batch requires at least one output")
+    for target, data in updates.items():
+        if not isinstance(target, (str, Path)) or not isinstance(data, dict):
+            raise ValueError("atomic batch requires path -> JSON object entries")
+    manifest = Path(manifest)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    recover_batch(manifest)
+    transaction = uuid4().hex
+    files = []
+    try:
+        for target, data in updates.items():
+            target = Path(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, staged = tempfile.mkstemp(prefix=f".innpred-{transaction}-", dir=target.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(data, stream, indent=2, allow_nan=False)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except BaseException:
+                Path(staged).unlink(missing_ok=True)
+                raise
+            digest = hashlib.sha256(Path(staged).read_bytes()).hexdigest()
+            files.append({"target": str(target), "staged": staged, "sha256": digest})
+        atomic_json(manifest, {"version": 1, "transaction": transaction, "files": files})
+        for entry in files:
+            _fsync_dir(Path(entry["staged"]).parent)
+        return recover_batch(manifest)
+    except BaseException:
+        for entry in files:
+            Path(entry["staged"]).unlink(missing_ok=True)
+        raise
+
+
+def recover_batch(manifest: Path) -> dict:
+    """Finish or validate a previously staged multi-file commit."""
+    manifest = Path(manifest)
+    try:
+        document = read_json(manifest)
+    except FileNotFoundError:
+        return {"status": "none"}
+    if document.get("version") != 1 or not isinstance(document.get("files"), list):
+        raise ValueError("invalid output transaction manifest")
+    files = document["files"]
+    renamed = 0
+    for entry in files:
+        target, staged = Path(entry["target"]), Path(entry["staged"])
+        if staged.is_file():
+            if hashlib.sha256(staged.read_bytes()).hexdigest() != entry["sha256"]:
+                raise ValueError(f"staged output changed before commit: {target}")
+            os.replace(staged, target)
+            renamed += 1
+        elif (not target.is_file()
+              or hashlib.sha256(target.read_bytes()).hexdigest() != entry["sha256"]):
+            raise ValueError(f"unrecoverable output transaction for {target}")
+    for entry in files:
+        Path(entry["staged"]).unlink(missing_ok=True)
+        _fsync_dir(Path(entry["target"]).parent)
+    manifest.unlink(missing_ok=True)
+    _fsync_dir(manifest.parent)
+    return {"status": "committed", "renamed": renamed, "files": len(files)}
 
 
 def _invalid_constant(value: str) -> None:

@@ -1,14 +1,17 @@
 """Supervise the brokered worker pipeline and serialize forecast cycles."""
 from __future__ import annotations
 
+import fcntl
 import multiprocessing as mp
+import os
 import signal
 import sys
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from typing import Iterator
 from uuid import uuid4
 
 from .blotter import Blotter
@@ -22,13 +25,88 @@ _RESTART_LIMIT = 3
 _SHUTDOWN_SECONDS = 3.0
 _OCCUPANCY_TIMEOUT = 120.0
 _FAILURE_AUDIT_TIMEOUT = 30.0
+_SUPERVISOR_STATE_VERSION = 1
+
+
+@contextmanager
+def _supervisor_lock(state_file: Path) -> Iterator[None]:
+    """Fail fast when a second supervisor would share this profile's state."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"another supervisor holds {lock_path}; use instance-specific paths") from exc
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def _serialize_cycle(cycle: _Cycle | None) -> dict | None:
+    if cycle is None:
+        return None
+    return {"cycle_id": cycle.cycle_id, "payload": cycle.payload,
+            "occupancy_signature": cycle.occupancy_signature, "attempt": cycle.attempt,
+            "done": cycle.done, "audited": cycle.audited, "claimed": cycle.claimed}
+
+
+def _restore_cycle(value: object) -> _Cycle | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("invalid supervisor cycle state")
+    try:
+        payload = value["payload"]
+        if not isinstance(payload, dict) or not isinstance(value["cycle_id"], str) \
+                or not isinstance(value["occupancy_signature"], str):
+            raise ValueError
+        cycle = _Cycle(value["cycle_id"], payload, value["occupancy_signature"])
+        cycle.attempt = int(value.get("attempt", 0))
+        cycle.done = bool(value.get("done", False))
+        cycle.audited = bool(value.get("audited", False))
+        cycle.claimed = bool(value.get("claimed", False))
+        return cycle
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("invalid supervisor cycle state") from exc
+
+
+def _save_state(path: Path, *, active: _Cycle | None, waiting: _Cycle | None,
+                last_signature: str | None, deferred_once: str | None, deferred_record: dict) -> None:
+    atomic_json(path, {"version": _SUPERVISOR_STATE_VERSION, "saved_at": _now(),
+                       "active": _serialize_cycle(active), "waiting": _serialize_cycle(waiting),
+                       "last_signature": last_signature, "deferred_once": deferred_once,
+                       "deferred_record": deferred_record})
+
+
+def _load_state(path: Path) -> dict:
+    try:
+        state = read_json(path)
+        if state.get("version") != _SUPERVISOR_STATE_VERSION:
+            return {}
+        _restore_cycle(state.get("active"))
+        _restore_cycle(state.get("waiting"))
+        return state
+    except (FileNotFoundError, ValueError, TypeError, OSError):
+        return {}
+
+
+def _clear_state(path: Path, checkpoint: Path) -> None:
+    path.unlink(missing_ok=True)
+    checkpoint.unlink(missing_ok=True)
 
 
 class _Topology:
     """Own one generation of processes and queues; only the broker routes messages."""
 
     def __init__(self, config: Config) -> None:
-        blotter = Blotter(config.blotter_dir)
+        journal = {
+            "journal_path": getattr(config, "event_journal_file", None),
+            "journal_max_bytes": getattr(config, "event_journal_max_bytes", 0),
+            "journal_files": getattr(config, "event_journal_files", 0),
+        }
+        blotter = Blotter(config.blotter_dir, **journal)
         self.ctx = mp.get_context("spawn")
         self.ingress = self.ctx.Queue()
         self.inboxes = {name: self.ctx.Queue() for name in (*WORKERS, "supervisor")}
@@ -37,6 +115,7 @@ class _Topology:
         self.router = self.ctx.Process(
             name="broker", target=broker_main,
             args=(self.ingress, self.inboxes, config.blotter_dir, self.stop_event),
+            kwargs={**journal, "dedup_path": getattr(config, "message_dedup_file", None)},
         )
         self.workers = {
             name: self.ctx.Process(name=name, target=worker_main,
@@ -140,6 +219,10 @@ class _Cycle:
                  {**stage["payload"], "attempt": self.attempt, "_checkpoint": str(checkpoint)}, self.cycle_id)
 
 
+def _state_file(config: Config) -> Path:
+    return config.cycle_state_file or config.audit_file.with_name("cycle-state.json")
+
+
 def _report(message: str) -> None:
     print(f"innpred: {message}", file=sys.stderr)
 
@@ -157,37 +240,46 @@ def run(config: Config) -> int:
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, stop)
-        gate = None
-        if config.provider == "booking_page":
-            state = config.refresh_state_file or config.profile.parent / "refresh-state.json"
-            gate = RefreshGate(state, config.refresh_interval_seconds)
-            if config.once:
-                decision = gate.due()
-                horizon = horizon_dates(config.start_date, config.nights)
-                if not decision.allowed and _fresh_market(config, horizon, list(config.guest_counts)) is None:
-                    policy = decision.policy_state().as_dict()
-                    # No worker topology is needed, but the deferral remains durable and visible.
-                    from .messaging import Envelope
-                    from .workers import _audit
+        with _supervisor_lock(_state_file(config)):
+            from .commit import pending_manifest
+            from .util import recover_batch
 
-                    cycle_id = uuid4().hex
-                    config.blotter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    blotter = Blotter(config.blotter_dir)
-                    try:
-                        blotter.append({"sender": "supervisor", "event": "refresh.deferred",
-                                        "cycle_id": cycle_id, "status": policy["status"],
-                                        "created_at": _now(), "detail": policy})
-                    finally:
-                        blotter.close()
-                    _audit(config, Envelope("supervisor", "auditor", "audit.record", {
-                        "event": "acquisition.deferred", "status": policy["status"],
-                        "acquisition_policy": policy,
-                        "scraping_metrics": {"cache_hits": 0, "cache_misses": 1},
-                    }, cycle_id, uuid4().hex, _now()))
-                    _report(f"live refresh deferred for {decision.retry_after:.0f}s "
-                            f"(minimum {config.refresh_interval_seconds}s)")
-                    return 0
-        return _supervise(config, lambda: stop_at, gate)
+            recover_batch(pending_manifest(config))
+            gate = None
+            if config.provider == "booking_page":
+                state = config.refresh_state_file or config.profile.parent / "refresh-state.json"
+                gate = RefreshGate(state, config.refresh_interval_seconds,
+                                   fallback_last_scrape=_cache_last_scrape(config))
+                if config.once:
+                    decision = gate.due()
+                    horizon = horizon_dates(config.start_date, config.nights)
+                    if not decision.allowed and _fresh_market(config, horizon, list(config.guest_counts)) is None:
+                        policy = decision.policy_state().as_dict()
+                        # No worker topology is needed, but the deferral remains durable and visible.
+                        from .messaging import Envelope
+                        from .workers import _audit
+
+                        cycle_id = uuid4().hex
+                        config.blotter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        blotter = Blotter(config.blotter_dir,
+                                          journal_path=getattr(config, "event_journal_file", None),
+                                          journal_max_bytes=getattr(config, "event_journal_max_bytes", 0),
+                                          journal_files=getattr(config, "event_journal_files", 0))
+                        try:
+                            blotter.append({"sender": "supervisor", "event": "refresh.deferred",
+                                            "cycle_id": cycle_id, "status": policy["status"],
+                                            "created_at": _now(), "detail": policy})
+                        finally:
+                            blotter.close()
+                        _audit(config, Envelope("supervisor", "auditor", "audit.record", {
+                            "event": "acquisition.deferred", "status": policy["status"],
+                            "acquisition_policy": policy,
+                            "scraping_metrics": {"cache_hits": 0, "cache_misses": 1},
+                        }, cycle_id, uuid4().hex, _now()))
+                        _report(f"live refresh deferred for {decision.retry_after:.0f}s "
+                                f"(minimum {config.refresh_interval_seconds}s)")
+                        return 0
+            return _supervise(config, lambda: stop_at, gate)
     except (OSError, OverflowError, RuntimeError, ValueError) as exc:
         _report(str(exc))
         return 1
@@ -196,28 +288,57 @@ def run(config: Config) -> int:
             signal.signal(sig, handler)
 
 
+def _cache_last_scrape(config: Config) -> Callable[[], float | None]:
+    """Secondary evidence of the last acquisition when the gate state is lost."""
+    def read() -> float | None:
+        from .cache import MarketCache
+        from .provider import parse_timestamp
+
+        path = config.market_cache_file
+        if path is None or not Path(path).is_file():
+            return None
+        try:
+            with MarketCache(path) as cache:
+                row = cache.connection.execute(
+                    "SELECT created_at FROM cycles ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()
+            return parse_timestamp(row[0]).timestamp() if row else None
+        except (ValueError, OSError, KeyError, TypeError):
+            return None
+    return read
+
+
 def _supervise(config: Config, stop_deadline: Callable[[], float | None],
                gate: RefreshGate | None) -> int:
     config.blotter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".replay-", dir=config.blotter_dir) as directory:
-        return _run_topologies(config, stop_deadline, Path(directory), gate)
+    state_file = _state_file(config)
+    checkpoint = state_file.with_name(state_file.name + ".stage.json")
+    return _run_topologies(config, stop_deadline, checkpoint, state_file, gate)
 
 
 def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
-                    checkpoint_dir: Path, gate: RefreshGate | None) -> int:
+                    checkpoint: Path, state_file: Path, gate: RefreshGate | None) -> int:
     restarts = dict.fromkeys(WORKERS, 0)
     next_tick = next_poll = time.monotonic()
-    startup_pending = True
-    last_signature: str | None = None
-    baseline: dict | None = None
-    checkpoint = checkpoint_dir / "active.json"
-    active: _Cycle | None = None
-    waiting: _Cycle | None = None
+    saved = _load_state(state_file)
+    active: _Cycle | None = _restore_cycle(saved.get("active"))
+    waiting: _Cycle | None = _restore_cycle(saved.get("waiting"))
+    startup_pending = active is None and waiting is None
+    last_signature: str | None = saved.get("last_signature")
+    baseline: dict | None = active.payload.get("occupancy") if active else None
     check: _OccupancyCheck | None = None
     status = 0
-    deferred_once: str | None = None
-    deferred_started = 0.0
-    deferred_record: dict = {}
+    deferred_once: str | None = saved.get("deferred_once")
+    deferred_started = time.monotonic() if deferred_once else 0.0
+    deferred_record: dict = saved.get("deferred_record") or {}
+
+    def persist() -> None:
+        """Durably record the supervisor's in-flight cycle between generations."""
+        if active is None and waiting is None and deferred_once is None:
+            _clear_state(state_file, checkpoint)
+        else:
+            _save_state(state_file, active=active, waiting=waiting, last_signature=last_signature,
+                        deferred_once=deferred_once, deferred_record=deferred_record)
+
     # Two fetching stages each have a request budget; allow for retries and pacing.
     cycle_timeout = 120.0 + 4 * config.max_requests * (1 + config.retry_attempts) * (
         config.timeout_seconds + config.request_delay_seconds + 1.0
@@ -235,6 +356,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                                  pending.cycle_id)
                 if active is not None and active.failure is None:
                     active.start(bus, checkpoint)
+                    persist()
                 if deferred_once is not None:
                     # The old generation may have died before persisting this record.
                     bus.send("auditor", "audit.record", deferred_record, deferred_once)
@@ -304,6 +426,9 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                             market["scraping_metrics"] = _scraping_metrics(market, cache_hit=True, elapsed_ms=0)
                             with MarketCache(config.market_cache_file) as cache:
                                 cache.write_cycle(waiting.cycle_id, market)
+                                retention = getattr(config, "market_cache_retention_days", 0)
+                                if retention:
+                                    cache.prune(retention * 86400)
                             waiting.payload.update(cached_market=market, acquisition_policy=policy)
                             waiting.claimed = True
                             bus.note("scraping.metrics", waiting.cycle_id, status=market["status"], detail={
@@ -324,6 +449,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                                 # Keep the old baseline so a changed occupancy is retried.
                                 waiting = None
                                 next_poll = now + min(config.poll_seconds, max(claim.retry_after, 0.01))
+                                persist()
                             else:
                                 waiting.claimed = True
                         else:
@@ -335,6 +461,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                             active.payload.setdefault("acquisition_started_at", _now())
                             active.start(bus, checkpoint)
                             baseline = active.payload["occupancy"]
+                            persist()
                     # Forecast scheduling and occupancy polling do not depend on the scrape gate.
                     if deferred_once is None and waiting is None and check is None and (not config.once or active is None):
                         forced = startup_pending or now >= next_tick
@@ -351,9 +478,13 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                     continue
                 if (deferred_once == notice.cycle_id and notice.sender == "auditor"
                         and notice.topic == "cycle.audited" and notice.payload.get("event") == "acquisition.deferred"):
+                    deferred_once = None
+                    persist()
                     return 0
                 if deferred_once == notice.cycle_id and notice.topic == "cycle.error":
                     _report(f"deferred acquisition audit failed: {notice.payload}")
+                    deferred_once = None
+                    persist()
                     return 1
                 pending = (check if check and notice.cycle_id == check.cycle_id else
                            active if active and notice.cycle_id == active.cycle_id else None)
@@ -364,6 +495,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                 if notice.topic == "cycle.error":
                     _report(f"cycle {pending.cycle_id} ({notice.sender}): {notice.payload}")
                     status = 1
+                    persist()
                     if notice.sender != "auditor":
                         if pending.failed_at is None:
                             pending.failed_at = time.monotonic()
@@ -381,6 +513,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         check = None
                     else:
                         active = None
+                    persist()
                     continue
                 if pending.failed_at is not None:
                     continue
@@ -397,6 +530,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                             comparison = active.occupancy_signature if active else last_signature
                             if check.forced or current != comparison:
                                 waiting = _Cycle(check.cycle_id, {"occupancy": occupancy, "force": check.forced}, current)
+                                persist()
                         check = None
                     continue
                 if notice.sender == "publisher" and notice.topic == "cycle.done":
@@ -407,8 +541,16 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                 elif audit_event == "cycle.done":
                     active.audited = True
                 if active.done and active.audited:
+                    from .commit import commit_cycle
+
+                    try:
+                        commit_cycle(config, active.cycle_id)
+                    except (OSError, ValueError, TypeError) as exc:
+                        _report(f"cycle commit failed: {exc}")
+                        status = 1
                     last_signature = active.occupancy_signature
                     active = None
+                    persist()
                     if config.once:
                         return status
         finally:

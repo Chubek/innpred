@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -131,11 +133,81 @@ def _message_detail(envelope: Envelope) -> dict:
             "message_id": envelope.message_id, "attempt": envelope.attempt}
 
 
-def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, stop_event: Event) -> None:
+class DedupCache:
+    """Bounded duplicate filter, optionally persisted across broker restarts.
+
+    The in-memory form preserves the original behaviour for callers that do not
+    supply a path.  With a path, routed message IDs live in SQLite so that a
+    restarted broker does not forward a replayed message a second time.  This
+    suppresses duplicates; it does not turn multiprocessing queues into a
+    durable, exactly-once transport.
+    """
+
+    def __init__(self, path: Path | None = None, limit: int = _DEDUP_LIMIT):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("dedup limit must be a positive integer")
+        self.limit = limit
+        self.connection: sqlite3.Connection | None = None
+        self.seen: set[str] = set()
+        self.recent: deque[str] = deque()
+        if path is not None:
+            try:
+                path = Path(path).expanduser().resolve()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                connection = sqlite3.connect(str(path), timeout=30)
+                connection.execute("PRAGMA busy_timeout=30000")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS routed (message_id TEXT PRIMARY KEY, routed_at REAL NOT NULL)")
+                connection.commit()
+                self.connection = connection
+                self.prune()
+            except (sqlite3.DatabaseError, OSError):
+                # An unreadable dedup file must not kill the broker; duplicate
+                # suppression degrades to the in-memory window for this run.
+                if self.connection is not None:
+                    self.connection.close()
+                self.connection = None
+
+    def __contains__(self, message_id: str) -> bool:
+        if self.connection is None:
+            return message_id in self.seen
+        row = self.connection.execute("SELECT 1 FROM routed WHERE message_id=?", (message_id,)).fetchone()
+        return row is not None
+
+    def add(self, message_id: str, moment: float) -> None:
+        if self.connection is None:
+            if len(self.recent) == self.limit:
+                self.seen.remove(self.recent.popleft())
+            self.recent.append(message_id)
+            self.seen.add(message_id)
+            return
+        with self.connection:
+            self.connection.execute("INSERT OR REPLACE INTO routed VALUES (?,?)", (message_id, moment))
+        self.prune()
+
+    def prune(self) -> None:
+        """Keep the newest ``limit`` IDs; the bound is on stored history, not time."""
+        if self.connection is None:
+            return
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM routed WHERE message_id IN ("
+                "SELECT message_id FROM routed ORDER BY routed_at DESC, message_id DESC LIMIT -1 OFFSET ?)",
+                (self.limit,))
+
+    def close(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
+def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, stop_event: Event,
+                *, journal_path: Path | None = None, journal_max_bytes: int = 0,
+                journal_files: int = 0, dedup_path: Path | None = None) -> None:
     """Route solely by recipient and log routing outcomes; drain on stop."""
-    blotter = Blotter(blotter_dir)
-    seen: set[str] = set()
-    recent: deque[str] = deque()
+    blotter = Blotter(blotter_dir, journal_path=journal_path, journal_max_bytes=journal_max_bytes,
+                      journal_files=journal_files)
+    seen = DedupCache(dedup_path)
     try:
         _note(blotter, "broker", "broker.started")
         while True:
@@ -158,11 +230,9 @@ def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, st
                 _note(blotter, "broker", "broker.duplicate", message.cycle_id, "skipped", detail)
             else:
                 target.put(message.to_dict())
-                if len(recent) == _DEDUP_LIMIT:
-                    seen.remove(recent.popleft())
-                recent.append(message.message_id)
-                seen.add(message.message_id)
+                seen.add(message.message_id, time.time())
                 _note(blotter, "broker", "broker.routed", message.cycle_id, detail=detail)
         _note(blotter, "broker", "broker.stopped")
     finally:
+        seen.close()
         blotter.close()

@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from collections import Counter, OrderedDict
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -57,11 +55,12 @@ def _read_occupancy(config: Config) -> dict:
     if config.logistics_script is None:
         return _validate_occupancy(read_json(config.occupancy_file))
     # A logistics hook is operator-trusted Python, never code from a market feed.
-    completed = subprocess.run(
-        [sys.executable, str(config.logistics_script)], cwd=config.profile.parent,
-        capture_output=True, encoding="utf-8", timeout=30, check=True,
-    )
-    return _validate_occupancy(json.loads(completed.stdout))
+    from .hooks import run_hook
+
+    stdout = run_hook(config.logistics_script, cwd=config.profile.parent, timeout=30,
+                      writable_paths=getattr(config, "hook_writable_paths", ()),
+                      sandbox=getattr(config, "hook_sandbox", True))
+    return _validate_occupancy(json.loads(stdout))
 
 
 def _changed(previous: dict | None, current: dict, config: Config) -> bool:
@@ -126,7 +125,9 @@ def _fresh_market(config: Config, horizon: list[str], guest_counts: list[int]) -
             # An errored or wholly unpriced acquisition is not a usable fallback.
             if (market.get("errors") or market.get("status") not in {"ok", "partial"}
                     or not market.get("quotes") or not market.get("nights")
-                    or not any(night.get("count", 0) > 0 for night in market["nights"])):
+                    or not any(night.get("count", 0) > 0 for night in market["nights"])
+                    or any(quote.get("timestamp_is_observation") is False for quote in market["quotes"])):
+                # An ingestion-stamped quote is not evidence of a current price.
                 continue
             try:
                 stamps = [parse_timestamp(metadata["acquired_at"]),
@@ -295,6 +296,9 @@ def _stage(name: str, config: Config, message: Envelope) -> list[_Response]:
             if path is not None:
                 with MarketCache(path) as cache:
                     cache.write_cycle(cycle_id, market)
+                    retention = getattr(config, "market_cache_retention_days", 0)
+                    if retention:
+                        cache.prune(retention * 86400)
         return [("trainer", "market.snapshot", {**context, "market": market})]
 
     market = payload["market"]
@@ -346,7 +350,9 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
 
     if name not in WORKERS:
         raise ValueError(f"unknown worker: {name}")
-    blotter = Blotter(blotter_dir)
+    blotter = Blotter(blotter_dir, journal_path=getattr(config, "event_journal_file", None),
+                      journal_max_bytes=getattr(config, "event_journal_max_bytes", 0),
+                      journal_files=getattr(config, "event_journal_files", 0))
     try:
         client = BusClient(name, ingress, inbox, blotter)
     except Exception:

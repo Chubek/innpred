@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -139,7 +140,9 @@ class MarketCache:
         con.execute("INSERT OR IGNORE INTO cycle_observations VALUES (?,?)", (cycle_id, row_id))
         con.execute("INSERT OR IGNORE INTO provenance VALUES (?,?,?)", (row_id, quote.get("parser_version"),
                     _json({"provenance": quote.get("provenance"), "timestamp_source": quote.get("timestamp_source"),
-                           "retrieved_at_source": quote.get("retrieved_at_source")})))
+                           "retrieved_at_source": quote.get("retrieved_at_source"),
+                           "observed_at": quote.get("observed_at"), "ingested_at": quote.get("ingested_at"),
+                           "timestamp_is_observation": quote.get("timestamp_is_observation")})))
 
     def read_cycle(self, cycle_id: str) -> dict | None:
         row = self.connection.execute("SELECT snapshot_json FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
@@ -154,6 +157,41 @@ class MarketCache:
             self.connection.execute(
                 "INSERT INTO properties VALUES (?,?,?,?) ON CONFLICT(property_id) DO UPDATE SET record_json=excluded.record_json, verified_at=excluded.verified_at, provenance_json=excluded.provenance_json WHERE excluded.verified_at >= properties.verified_at",
                 (record["property_id"], _json(record), stamp, _json(provenance or {})))
+
+    def prune(self, retention_seconds: float, *, now: datetime | None = None) -> dict:
+        """Delete complete cycles older than the retention window, transactionally.
+
+        The registry is deliberately not pruned here: its freshness is governed
+        by ``registry_freshness_seconds`` at read time.  Only whole cycles and
+        observations no longer referenced by any retained cycle are removed.
+        """
+        if (isinstance(retention_seconds, bool) or not isinstance(retention_seconds, (int, float))
+                or not math.isfinite(retention_seconds) or retention_seconds <= 0):
+            raise ValueError("retention_seconds must be a finite positive number")
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        cutoff = (moment.astimezone(timezone.utc) - timedelta(seconds=float(retention_seconds))).isoformat()
+        con = self.connection
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            old = [row[0] for row in con.execute(
+                "SELECT cycle_id FROM cycles WHERE created_at < ?", (cutoff,))]
+            for cycle_id in old:
+                con.execute("DELETE FROM cycle_observations WHERE cycle_id=?", (cycle_id,))
+                con.execute("DELETE FROM coverage WHERE cycle_id=?", (cycle_id,))
+                con.execute("DELETE FROM cycles WHERE cycle_id=?", (cycle_id,))
+            con.execute("DELETE FROM provenance WHERE observation_id NOT IN "
+                        "(SELECT observation_id FROM cycle_observations)")
+            removed_observations = con.execute(
+                "DELETE FROM observations WHERE observation_id NOT IN "
+                "(SELECT observation_id FROM cycle_observations)").rowcount
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        return {"cutoff": cutoff, "removed_cycles": len(old),
+                "removed_observations": max(0, removed_observations)}
 
     def get_properties(self, max_age_seconds: float, *, now: datetime | None = None) -> list[dict]:
         """Return only metadata verified within max_age_seconds, never future records."""

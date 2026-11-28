@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
+*.egg-info
 *.egg-info/
+.eggs/
 .venv/
 .env
 *.log
@@ -8,7 +10,25 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
+.mypy_cache
+.mypy_cache/
+.ruff_cache
+.ruff_cache/
 .coverage
+htmlcov/
+
+# Generated runtime outputs; the example inputs below stay tracked.
 forecast.json
+audit.json
+model.json
 occupancy.json
+blotter.mmap
+blotter.lock
 *.so
+
+# Example inputs are source fixtures, not generated output.
+!examples/occupancy.json
+!examples/market.json
+!examples/history.json
+!examples/profile.toml
+!examples/profile-offline.toml

@@ -1,2 +1,3 @@
 # Runtime uses Python >=3.11 standard library only.
-# For development: pip install -e '.[test]'
+# No third-party runtime dependencies are required.
+# For development and tests: pip install -e '.[test]'

@@ -1,4 +1,5 @@
 # Fictional feed; fixed dates and guest counts intentionally match market.json.
+# Missing quote timestamps are stamped at ingestion, not evidence of an actual observation.
 [source]
 provider = "file"
 provider_file = "market.json"
@@ -26,6 +27,7 @@ audit_file = "audit.json"
 model_file = "model.json"
 blotter_dir = "/dev/shm/innpred-offline"
 refresh_state_file = "refresh-state.json"
+market_cache_file = "market-cache.sqlite3"
 
 [model]
 history_file = "history.json"

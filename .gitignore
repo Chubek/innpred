@@ -25,6 +25,12 @@ occupancy.json
 blotter.mmap
 blotter.lock
 refresh-state.json*
+
+# Run-time market caches and their SQLite journal files.
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 *.so
 
 # Example inputs are source fixtures, not generated output.

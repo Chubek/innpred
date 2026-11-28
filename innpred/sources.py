@@ -5,6 +5,7 @@ import json
 import math
 from contextlib import contextmanager
 import re
+import sqlite3
 import subprocess
 import sys
 from collections import Counter
@@ -13,6 +14,7 @@ from string import Formatter
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .browser import BrowserFetch
+from .cache import MarketCache
 from .config import Config
 from .http import Fetch, PublicHTTP, booking_url
 from .parsers import (capacity, coordinates, distance_km, offers, positive_int,
@@ -150,13 +152,14 @@ def _candidate(record: dict, config: Config, anchor: tuple[float, float] | None,
     geo = coordinates(record)
     distance = (distance_km(anchor, geo) if anchor and geo else
                 _number(record.get("distance_km")) if source in _OFFLINE else None)
-    if distance is None or distance < 0:
+    if distance is None or not math.isfinite(distance) or distance < 0:
         return None, "missing_or_invalid_distance"
     if distance > config.radius_km:
         return None, "outside_radius"
     limit = capacity(record)
-    if (source in _OFFLINE and limit is None
-            and any(record.get(key) is not None for key in ("max_guests", "maxGuests"))):
+    if (limit is None
+            and (any(record.get(key) is not None for key in ("max_guests", "maxGuests"))
+                 or record.get("occupancy") is not None)):
         return None, "invalid_capacity"
     limit = limit or implied_capacity
     if limit is not None and limit < min(config.guest_counts):
@@ -164,7 +167,13 @@ def _candidate(record: dict, config: Config, anchor: tuple[float, float] | None,
     return {"property_id": ident, "name": name, "url": url, "property_type": actual_type,
             "latitude": geo[0] if geo else None, "longitude": geo[1] if geo else None,
             "distance_km": distance, "max_guests": limit, "room_type": _string(record.get("room_type")),
-            "source": source}, ""
+            "source": source, "provenance": {
+                "identity": "provider_id" if _identifier(record) else "canonical_url",
+                "property_type": source, "coordinates": source if geo else "unavailable",
+                "distance": "haversine" if anchor and geo else "provider_reported",
+                "anchor": "configured" if config.latitude is not None and config.longitude is not None else "source_metadata",
+                "capacity": source if capacity(record) is not None else ("quote" if implied_capacity else "unknown"),
+            }}, ""
 
 
 def _authorized_discovery(config: Config, result: dict) -> None:
@@ -215,7 +224,11 @@ def _authorized_discovery(config: Config, result: dict) -> None:
             seen_urls.add(key)
     if not kind:
         result["errors"].append({"stage": "discovery", "error": "no comparable property type specified"})
-    coverage.update(properties_seen=len(properties), properties_rejected=dict(rejected))
+    coverage.update(properties_seen=len(properties), properties_encountered=len(properties),
+                    properties_unique=len(seen_ids), properties_verified=len(result["candidates"]),
+                    properties_deduplicated=rejected["duplicate"], properties_registry_retained=0,
+                    properties_geographically_excluded=rejected["outside_radius"],
+                    properties_capacity_excluded=rejected["insufficient_capacity"], properties_rejected=dict(rejected))
     stays = requested_stays(horizon_dates(config.start_date, config.nights), list(config.guest_counts), config.max_guests)
     coverage["complete"] = (not result["errors"] and not (rejected.keys() - _PROPERTY_EXCLUSIONS)
                             and {"properties", "quotes"} <= feed.keys()
@@ -245,7 +258,8 @@ def _page(client: PublicHTTP, url: str, errors: list[dict], stage: str) -> tuple
         found, _ = records(html)
         return found, effective
     except (OSError, ValueError) as exc:
-        errors.append({"stage": stage, "url": url, "error": str(exc)})
+        errors.append({"stage": stage, "url": url, "error": str(exc),
+                       "code": getattr(exc, "code", "parsing_failure")})
         return [], url
 
 
@@ -284,6 +298,31 @@ def _match_detail(items: list[dict], url: str) -> dict | None:
     return next(iter(explicit), unlabeled[0] if len(matches) == len(unlabeled) == 1 else None)
 
 
+def _discovery_offsets(config: Config) -> list[int]:
+    """Bounded, evenly distributed dates; explicit offsets override the default."""
+    if config.discovery_date_offsets:
+        return sorted(set(offset for offset in config.discovery_date_offsets if 0 <= offset < config.nights))
+    count = min(3, config.nights)
+    return sorted({round(i * (config.nights - 1) / (count - 1)) for i in range(count)}) if count > 1 else [0]
+
+
+def _budget_plan(config: Config) -> dict:
+    # Discovery and quote workers instantiate separate clients, hence two policy
+    # checks. Transport accounts for all actual retries, redirects and browser
+    # activity; this plan reserves ordinary attempts, not guaranteed successes.
+    policy = 2 if config.respect_robots else 0
+    initial_quotes = min(config.nights, max(0, config.max_requests - policy - 1))
+    spare = max(0, config.max_requests - policy - 1 - initial_quotes)
+    if config.budget_strategy == "balanced" and not spare and initial_quotes > 1:
+        initial_quotes -= 1
+        spare = 1
+    discovery = min(len(_discovery_offsets(config)), spare)
+    return {"budget": config.max_requests, "policy_reserve": policy, "subject_reserve": 1,
+            "initial_quote_reserve": initial_quotes, "discovery_reserve": discovery,
+            "discovery_ceiling": max(0, config.max_requests - 1 - initial_quotes),
+            "strategy": config.budget_strategy}
+
+
 def _booking_discovery(config: Config, result: dict, fetch: Fetch | None) -> None:
     with _http_client(config, fetch) as client:
         _booking_discovery_client(config, result, client)
@@ -293,7 +332,7 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
     errors = result["errors"]
     source_url = booking_url(config.url)
     found, effective = _page(client, source_url, errors, "source_page")
-    if client.blocked:
+    if client.blocked or errors:
         result["coverage"].update(complete=False, http=_http_coverage(client),
                                    search_pages_planned=0, properties_seen=0,
                                    properties_rejected={})
@@ -312,21 +351,32 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
     if not config.search_url_template:
         errors.append({"stage": "search", "error": "no explicit search_url_template; property pages are not inventory listings"})
     day = config.start_date or date.today()
-    checkin, checkout = day.isoformat(), (day + timedelta(days=1)).isoformat()
-    guests = config.guest_counts[0]
     coverage = result["coverage"]
-    coverage.update(complete=False, search_checkin=checkin, search_checkout=checkout, search_guests=guests,
+    plan = _budget_plan(config)
+    offsets = _discovery_offsets(config)
+    coverage.update(complete=False, search_checkin=day.isoformat(),
+                    search_checkout=(day + timedelta(days=1)).isoformat(), search_guests=config.guest_counts[0],
+                    discovery_dates=[(day + timedelta(days=i)).isoformat() for i in offsets], budget_plan=plan,
                     search_pages_requested=0, search_pages_fetched=0, property_pages_requested=0)
+    schedules = []
     try:
-        urls = _search_urls(config, checkin, checkout, guests)
+        for offset in offsets:
+            checkin = day + timedelta(days=offset)
+            schedules.append(_search_urls(config, checkin.isoformat(), (checkin + timedelta(days=1)).isoformat(),
+                                          config.guest_counts[offset]))
+        # Interleave pagination so one date cannot monopolize discovery.
+        urls = [pages[index] for index in range(config.search_pages) for pages in schedules if index < len(pages)]
     except ValueError as exc:
         errors.append({"stage": "search", "error": str(exc)})
         urls = []
     coverage["search_pages_planned"] = len(urls)
     pending: dict[str, list[tuple[dict, str]]] = {}
     rejected: Counter[str] = Counter()
+    conflict_keys: set[str] = set()
+    appearances = 0
     for url in urls if kind and anchor and not client.blocked else ():
-        if client.request_count >= config.max_requests:
+        if (errors or client.request_count >= plan["discovery_ceiling"]
+                or coverage["search_pages_requested"] >= config.max_pages):
             break
         coverage["search_pages_requested"] += 1
         before = len(errors)
@@ -334,6 +384,7 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
         if len(errors) == before:
             coverage["search_pages_fetched"] += 1
         for raw in items:
+            appearances += 1
             public = _property_url(raw.get("url") or raw.get("@id"), effective)
             key = _url_key(public)
             if not key:
@@ -342,11 +393,23 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
             if key in own_urls or (own_id and _identifier(raw) == own_id):
                 rejected["own_property"] += 1
                 continue
+            if key in pending:
+                rejected["duplicate"] += 1
+                existing_ids = {_identifier(item) for item, _ in pending[key] if _identifier(item)}
+                if _identifier(raw) and existing_ids and _identifier(raw) not in existing_ids:
+                    rejected["identity_conflict"] += 1
+                    conflict_keys.add(key)
+                    continue
             pending.setdefault(key, []).append((dict(raw, url=public), public))
         if client.blocked or client.request_count >= config.max_requests:
             break
     seen_ids = set()
-    for variants in pending.values():
+    id_urls: dict[str, str] = {}
+    for key, variants in pending.items():
+        if client.blocked:
+            break
+        if key in conflict_keys:
+            continue
         candidate = None
         reasons = []
         for raw, public in variants:
@@ -357,7 +420,7 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
         if candidate is None and not any(reason in {"outside_radius", "insufficient_capacity"} for reason in reasons):
             # Card-only results need independent metadata before admission.
             if (coverage["search_pages_requested"] + coverage["property_pages_requested"] >= config.max_pages or client.blocked
-                    or client.request_count >= config.max_requests):
+                    or client.request_count >= plan["discovery_ceiling"]):
                 rejected["unverified_property"] += 1
                 continue
             detail_url = variants[0][1]
@@ -374,10 +437,50 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
         identity = candidate["property_id"], _url_key(candidate["url"])
         if any(key in seen_ids for key in identity):
             rejected["duplicate"] += 1
+            if identity[0] in id_urls and id_urls[identity[0]] != identity[1]:
+                rejected["identity_conflict"] += 1
+                conflict_keys.update((identity[1], id_urls[identity[0]]))
+                result["candidates"] = [item for item in result["candidates"]
+                                        if item["property_id"] != identity[0]]
             continue
+        id_urls[identity[0]] = identity[1]
         seen_ids.update(identity)
         result["candidates"].append(candidate)
-    coverage.update(properties_seen=len(pending), properties_rejected=dict(rejected), http=_http_coverage(client))
+    # Fresh registry entries are re-filtered against the current anchor, category,
+    # radius, and guest requirements; expired entries are never silently reused.
+    registry_retained = 0
+    cache_path = getattr(config, "market_cache_file", None)
+    if cache_path and not client.blocked:
+        try:
+            with MarketCache(cache_path) as cache:
+                for saved in cache.get_properties(config.registry_freshness_seconds):
+                    if saved.get("source") != "booking_page":
+                        continue
+                    candidate, _ = _candidate(saved, config, anchor, kind, source="booking_page", base=source_url)
+                    if candidate is None:
+                        continue
+                    key = _url_key(candidate["url"])
+                    if key in conflict_keys or key in own_urls or candidate["property_id"] == own_id or any(
+                            token in seen_ids for token in (key, candidate["property_id"])):
+                        continue
+                    candidate["provenance"] = saved.get("provenance", {})
+                    candidate["verified_at"] = saved["verified_at"]
+                    candidate["registry_retained"] = True
+                    result["candidates"].append(candidate)
+                    seen_ids.update((key, candidate["property_id"]))
+                    registry_retained += 1
+                stamp = datetime.now(timezone.utc).isoformat()
+                for candidate in result["candidates"]:
+                    if not candidate.get("registry_retained"):
+                        cache.put_property(candidate, stamp, candidate.get("provenance", {}))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            errors.append({"stage": "registry", "error": str(exc)})
+    coverage.update(properties_seen=len(pending), properties_encountered=appearances,
+                    properties_unique=len(pending), properties_verified=len(result["candidates"]) - registry_retained,
+                    properties_deduplicated=rejected["duplicate"], properties_registry_retained=registry_retained,
+                    properties_geographically_excluded=rejected["outside_radius"],
+                    properties_capacity_excluded=rejected["insufficient_capacity"],
+                    properties_rejected=dict(rejected), http=_http_coverage(client))
     result["fetched_urls"] = client.fetched_urls
 
 
@@ -431,7 +534,8 @@ def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int
     if party != guests:
         return None, "wrong_party_size"
     declared_capacity = capacity(raw)
-    if declared_capacity is None and any(raw.get(key) is not None for key in ("max_guests", "maxGuests")):
+    if declared_capacity is None and (any(raw.get(key) is not None for key in ("max_guests", "maxGuests"))
+                                      or raw.get("occupancy") is not None):
         return None, "invalid_capacity"
     limit = declared_capacity or candidate.get("max_guests") or (party if public else None)
     property_limit = candidate.get("max_guests")
@@ -456,16 +560,25 @@ def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int
         return None, "invalid_price"
     raw_url = raw.get("url")
     url = (_property_url(raw_url, candidate["url"]) or candidate["url"]) if public else (_string(raw_url) or candidate["url"])
-    return {"property_id": candidate["property_id"], "date": checkin, "checkin": checkin, "checkout": checkout,
-            "currency": code, "price": price, "available": available, "max_guests": limit, "guests": party,
-            "room_type": _string(raw.get("room_type", raw.get("roomType"))) or candidate.get("room_type", ""),
-            "url": url, "retrieved_at": _string(raw.get("retrieved_at")) or retrieved_at}, ""
+    quote = {"property_id": candidate["property_id"], "date": checkin, "checkin": checkin, "checkout": checkout,
+             "currency": code, "price": price, "available": available, "max_guests": limit, "guests": party,
+             "room_type": _string(raw.get("room_type", raw.get("roomType"))) or candidate.get("room_type", ""),
+             "url": url, "retrieved_at": _string(raw.get("retrieved_at")) or retrieved_at}
+    for field in ("rate_plan", "refundable", "breakfast_included", "tax_included", "fees_included",
+                  "mandatory_fees", "price_semantics", "provenance", "parser_version", "timestamp_source",
+                  "retrieved_at_source"):
+        if field in raw:
+            quote[field] = raw[field]
+    if "timestamp_source" not in quote:
+        quote["timestamp_source"] = "provider" if _string(raw.get("retrieved_at")) else "innpred"
+    return quote, ""
 
 
 def quote_key(quote: dict) -> tuple:
     """Identify equivalent observations regardless of retrieval timestamp or tracking URL."""
-    return tuple(quote[key] for key in ("property_id", "date", "guests", "currency", "available", "price",
-                                       "max_guests", "room_type"))
+    return tuple(str(quote.get(key, "")) for key in ("property_id", "date", "guests", "currency", "available", "price",
+                      "max_guests", "room_type", "rate_plan", "refundable", "breakfast_included",
+                      "tax_included", "fees_included", "mandatory_fees", "price_semantics", "retrieved_at"))
 
 
 def _authorized_quotes(config: Config, discovery: dict, result: dict, stays: dict[str, tuple[str, int]], stamp: str) -> None:
@@ -541,7 +654,14 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
         if property_type(item) and type_key(property_type(item)) != type_key(candidate["property_type"]):
             rejected["type_mismatch"] += 1
             return
-        for raw in offers(item):
+        diagnostics: list[dict] = []
+        parsed = offers(item, diagnostics=diagnostics)
+        for diagnostic in diagnostics:
+            if diagnostic.get("status") == "rejected":
+                rejected["parser_" + str(diagnostic.get("reason") or "unknown")] += 1
+        for raw in parsed:
+            raw = dict(raw, provenance={"parser": raw.get("_parser", "json_ld_offer"),
+                                        "property": "enclosing_record", "context": "direct"})
             quote, reason = comparable_quote(raw, candidate, {day: stays[day]}, currency,
                                              public=True, retrieved_at=stamp)
             if quote is None:
@@ -551,47 +671,68 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
                 if quote["available"] and quote["price"] is not None:
                     priced.add(quote["property_id"])
 
+    priced_by_day: dict[str, set[str]] = {day: set() for day in stays}
+    queues: dict[str, list[tuple[str, dict | None]]] = {}
     for day, (checkout, guests) in stays.items():
-        night = per_night[day] = {"search_pages_requested": 0, "search_pages_fetched": 0,
-                                 "property_pages_requested": 0, "priced_properties": 0}
-        if not candidates or client.blocked or client.request_count >= config.max_requests:
-            continue
-        priced: set[str] = set()
+        per_night[day] = {"search_pages_requested": 0, "search_pages_fetched": 0,
+                          "property_pages_requested": 0, "priced_properties": 0,
+                          "budget_omissions": 0}
         try:
-            urls = _search_urls(config, day, checkout, guests)
+            searches = [(url, None) for url in _search_urls(config, day, checkout, guests)]
         except ValueError as exc:
             errors.append({"stage": "quote_search", "date": day, "error": str(exc)})
-            urls = []
-        for url in urls:
-            night["search_pages_requested"] += 1
-            before = len(errors)
-            items, effective = _page(client, url, errors, "quote_search")
-            if len(errors) == before:
-                night["search_pages_fetched"] += 1
-            for item in items:
-                public = _property_url(item.get("url") or item.get("@id"), effective)
-                candidate = by_url.get(_url_key(public)) if public else candidates.get(_identifier(item))
-                if candidate:
-                    harvest(item, candidate, day, priced)
+            searches = []
+        properties = [(_dated_property_url(c["url"], day, checkout, guests, currency), c)
+                      for c in candidates.values() if c.get("url")
+                      and (c.get("max_guests") is None or c["max_guests"] >= guests)]
+        queues[day] = searches + properties
+
+    # One attempt per night per round: initial horizon breadth precedes depth.
+    # Actual retries, redirects, robots and browser requests are charged by HTTP.
+    while candidates and any(queues.values()) and not client.blocked and client.request_count < config.max_requests:
+        for day in stays:
+            night, queue, priced = per_night[day], queues[day], priced_by_day[day]
             if client.blocked or client.request_count >= config.max_requests:
                 break
-        for ident, candidate in candidates.items():
-            if (night["search_pages_requested"] + night["property_pages_requested"] >= config.max_pages or client.blocked
-                    or client.request_count >= config.max_requests):
-                break
-            if ident in priced or (candidate.get("max_guests") is not None and candidate["max_guests"] < guests):
+            if night["search_pages_requested"] + night["property_pages_requested"] >= config.max_pages:
+                queue.clear()
                 continue
-            url = _dated_property_url(candidate["url"], day, checkout, guests, currency)
-            night["property_pages_requested"] += 1
-            items, effective = _page(client, url, errors, "quote_property_page")
-            if _url_key(effective) != _url_key(candidate["url"]):
-                rejected["unexpected_property_redirect"] += 1
+            while queue and queue[0][1] is not None and queue[0][1]["property_id"] in priced:
+                queue.pop(0)
+            if not queue:
                 continue
-            item = _match_detail(items, effective)
-            if item:
-                harvest(item, candidate, day, priced)
-        night["priced_properties"] = len(priced)
-    coverage.update(complete=False, http=_http_coverage(client), quotes_rejected=dict(rejected))
+            url, candidate = queue.pop(0)
+            before = len(errors)
+            if candidate is None:
+                night["search_pages_requested"] += 1
+                items, effective = _page(client, url, errors, "quote_search")
+                if len(errors) == before:
+                    night["search_pages_fetched"] += 1
+                elif errors[-1].get("code") in {"policy_denied", "rate_limited", "challenge", "budget_exhausted"}:
+                    client.blocked = True
+                for item in items:
+                    public = _property_url(item.get("url") or item.get("@id"), effective)
+                    match = by_url.get(_url_key(public)) if public else candidates.get(_identifier(item))
+                    if match:
+                        harvest(item, match, day, priced)
+            else:
+                night["property_pages_requested"] += 1
+                items, effective = _page(client, url, errors, "quote_property_page")
+                if len(errors) != before and errors[-1].get("code") in {
+                        "policy_denied", "rate_limited", "challenge", "budget_exhausted"}:
+                    client.blocked = True
+                if _url_key(effective) != _url_key(candidate["url"]):
+                    rejected["unexpected_property_redirect"] += 1
+                    continue
+                item = _match_detail(items, effective)
+                if item:
+                    harvest(item, candidate, day, priced)
+    for day, night in per_night.items():
+        night["priced_properties"] = len(priced_by_day[day])
+        if client.request_count >= config.max_requests:
+            night["budget_omissions"] = len(queues[day])
+    coverage.update(complete=False, http=_http_coverage(client), quotes_rejected=dict(rejected),
+                    budget_strategy=config.budget_strategy)
     result["fetched_urls"] = client.fetched_urls
 
 

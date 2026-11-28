@@ -66,7 +66,7 @@ def test_booking_profile_template_and_bounds(tmp_path: Path):
             "property_type": "Hotel",
             "latitude": 40.0,
             "longitude": -73.0,
-            "respect_robots": False,
+            "respect_robots": True,
         },
         forecast={"guests": 2, "nights": 2},
     )
@@ -74,7 +74,25 @@ def test_booking_profile_template_and_bounds(tmp_path: Path):
     assert config.provider == "booking_page"
     assert config.search_pages == 2
     assert config.guest_counts == (2, 2)
-    assert config.respect_robots is False
+    # Public-page scraping may not disable robots enforcement (directive item 34).
+    assert config.respect_robots is True
+
+    disabled = write_profile(
+        tmp_path / "disabled.toml",
+        source={
+            "provider": "booking_page",
+            "url": "https://www.booking.com/hotel/us/own.html",
+            "search_url_template": (
+                "https://www.booking.com/searchresults.html?ss=Somewhere&checkin={checkin}"
+                "&checkout={checkout}&group_adults={guests}&offset={offset}"
+            ),
+            "property_type": "Hotel",
+            "respect_robots": False,
+        },
+        forecast={"guests": 2, "nights": 2},
+    )
+    with pytest.raises(ValueError, match="respect_robots"):
+        load(disabled)
 
 
 @pytest.mark.parametrize(

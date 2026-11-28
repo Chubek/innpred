@@ -1,0 +1,170 @@
+"""Transactional SQLite archive of versioned market snapshots and registry metadata.
+
+A cycle ID is immutable: identical replay is a no-op and conflicting replay is
+an error. Snapshots and all derived rows commit together, so readers never see a
+partially written cycle. Each process should open its own MarketCache instance.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .provider import OBSERVATION_VERSION, parse_timestamp
+
+SCHEMA_VERSION = 1
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class MarketCache:
+    def __init__(self, path: str | Path):
+        if path is None:
+            raise ValueError("cache path is required")
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(str(self.path), timeout=30)
+        self.connection.execute("PRAGMA foreign_keys=ON")
+        self.connection.execute("PRAGMA busy_timeout=30000")
+        try:
+            self._migrate()
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def __enter__(self) -> MarketCache:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def _migrate(self) -> None:
+        # Serialize schema checks and migration across competing workers.
+        con = self.connection
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            version = con.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError(f"unsupported cache schema version {version}")
+            if version == 0:
+                statements = (
+                    "CREATE TABLE properties (property_id TEXT PRIMARY KEY, record_json TEXT NOT NULL, verified_at TEXT NOT NULL, provenance_json TEXT NOT NULL)",
+                    "CREATE INDEX properties_verified ON properties(verified_at)",
+                    "CREATE TABLE cycles (cycle_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, snapshot_hash TEXT NOT NULL, snapshot_json TEXT NOT NULL, observation_version INTEGER NOT NULL)",
+                    "CREATE INDEX cycles_created ON cycles(created_at)",
+                    "CREATE TABLE observations (observation_id INTEGER PRIMARY KEY, semantic_key TEXT NOT NULL UNIQUE, property_id TEXT NOT NULL, checkin TEXT NOT NULL, checkout TEXT NOT NULL, guests INTEGER NOT NULL, currency TEXT NOT NULL, retrieved_at TEXT NOT NULL, record_json TEXT NOT NULL)",
+                    "CREATE INDEX observations_property_date ON observations(property_id, checkin, checkout)",
+                    "CREATE INDEX observations_retrieved ON observations(retrieved_at)",
+                    "CREATE TABLE cycle_observations (cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id), observation_id INTEGER NOT NULL REFERENCES observations(observation_id), PRIMARY KEY(cycle_id, observation_id))",
+                    "CREATE TABLE provenance (observation_id INTEGER PRIMARY KEY REFERENCES observations(observation_id), parser_version TEXT, provenance_json TEXT NOT NULL)",
+                    "CREATE TABLE coverage (cycle_id TEXT NOT NULL REFERENCES cycles(cycle_id), stay_date TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY(cycle_id, stay_date))",
+                    "CREATE INDEX coverage_date ON coverage(stay_date)",
+                )
+                for sql in statements:
+                    con.execute(sql)
+                con.execute("PRAGMA user_version=1")
+                version = 1
+            if version != SCHEMA_VERSION:
+                raise ValueError(f"no migration for cache schema version {version}")
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+
+    def write_cycle(self, cycle_id: str, snapshot: dict) -> bool:
+        """Atomically archive a complete snapshot; return False for identical replay."""
+        if not isinstance(cycle_id, str) or not cycle_id.strip():
+            raise ValueError("cycle_id must be a nonempty string")
+        if not isinstance(snapshot, dict):
+            raise ValueError("snapshot must be an object")
+        document = _json(snapshot)
+        digest = hashlib.sha256(document.encode("utf-8")).hexdigest()
+        con = self.connection
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            previous = con.execute("SELECT snapshot_hash FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
+            if previous:
+                if previous[0] != digest:
+                    raise ValueError("conflicting replay for existing cycle")
+                con.commit()
+                return False
+            con.execute("INSERT INTO cycles VALUES (?,?,?,?,?)", (cycle_id, _now(), digest, document, OBSERVATION_VERSION))
+            for quote in snapshot.get("quotes", []):
+                self._insert_observation(cycle_id, quote)
+            for day, coverage in snapshot.get("coverage", {}).get("per_night", {}).items():
+                con.execute("INSERT INTO coverage VALUES (?,?,?)", (cycle_id, day, _json(coverage)))
+            con.commit()
+            return True
+        except BaseException:
+            con.rollback()
+            raise
+
+    def _insert_observation(self, cycle_id: str, quote: dict) -> None:
+        required = ("property_id", "checkin", "checkout", "guests", "currency", "retrieved_at")
+        if not isinstance(quote, dict) or any(quote.get(key) in (None, "") for key in required):
+            raise ValueError("observation missing semantic key fields")
+        timestamp = parse_timestamp(quote["retrieved_at"]).isoformat()
+        if (not isinstance(quote["property_id"], str) or not quote["property_id"].strip()
+                or type(quote["guests"]) is not int or quote["guests"] < 1
+                or not isinstance(quote["currency"], str) or not re.fullmatch(r"[A-Z]{3}", quote["currency"])):
+            raise ValueError("invalid observation identity, party size or currency")
+        # Semantic key includes stay, occupancy, currency, time and all supported
+        # room/rate characteristics; differing prices/statuses are never overwritten.
+        fields = (*required, "room_type", "max_guests", "rate_plan", "refundable", "breakfast_included",
+                  "tax_included", "mandatory_fees", "price_semantics", "available", "price")
+        key_data = {field: quote.get(field) for field in fields}
+        key_data["retrieved_at"] = timestamp
+        key = _digest(key_data)
+        con = self.connection
+        con.execute("INSERT OR IGNORE INTO observations (semantic_key, property_id, checkin, checkout, guests, currency, retrieved_at, record_json) VALUES (?,?,?,?,?,?,?,?)",
+                    (key, *(quote[field] for field in required[:-1]), timestamp, _json(quote)))
+        row_id = con.execute("SELECT observation_id FROM observations WHERE semantic_key=?", (key,)).fetchone()[0]
+        con.execute("INSERT OR IGNORE INTO cycle_observations VALUES (?,?)", (cycle_id, row_id))
+        con.execute("INSERT OR IGNORE INTO provenance VALUES (?,?,?)", (row_id, quote.get("parser_version"),
+                    _json({"provenance": quote.get("provenance"), "timestamp_source": quote.get("timestamp_source"),
+                           "retrieved_at_source": quote.get("retrieved_at_source")})))
+
+    def read_cycle(self, cycle_id: str) -> dict | None:
+        row = self.connection.execute("SELECT snapshot_json FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put_property(self, record: dict, verified_at: str, provenance: dict | None = None) -> None:
+        """Store verified registry metadata; older writes cannot replace newer ones."""
+        if not isinstance(record, dict) or not isinstance(record.get("property_id"), str) or not record["property_id"]:
+            raise ValueError("property requires a canonical property_id")
+        stamp = parse_timestamp(verified_at).isoformat()
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO properties VALUES (?,?,?,?) ON CONFLICT(property_id) DO UPDATE SET record_json=excluded.record_json, verified_at=excluded.verified_at, provenance_json=excluded.provenance_json WHERE excluded.verified_at >= properties.verified_at",
+                (record["property_id"], _json(record), stamp, _json(provenance or {})))
+
+    def get_properties(self, max_age_seconds: float, *, now: datetime | None = None) -> list[dict]:
+        """Return only metadata verified within max_age_seconds, never future records."""
+        if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float)) or not 0 <= max_age_seconds < float("inf"):
+            raise ValueError("max_age_seconds must be finite and nonnegative")
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None or moment.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        result = []
+        for record, verified, provenance in self.connection.execute("SELECT record_json, verified_at, provenance_json FROM properties ORDER BY property_id"):
+            age = (moment - parse_timestamp(verified)).total_seconds()
+            if 0 <= age <= max_age_seconds:
+                result.append({**json.loads(record), "verified_at": verified, "provenance": json.loads(provenance)})
+        return result

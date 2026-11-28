@@ -59,6 +59,18 @@ class Config:
     browser_wait_until: str = "domcontentloaded"
     refresh_interval_seconds: int = MIN_REFRESH_SECONDS
     refresh_state_file: Path | None = None
+    robots_cache_seconds: int = 21600
+    robots_timeout_seconds: float = 10.0
+    robots_max_bytes: int = 512000
+    robots_max_redirects: int = 3
+    discovery_date_offsets: tuple[int, ...] = ()
+    registry_freshness_seconds: int = 604800
+    observation_max_age_seconds: int = 86400
+    market_cache_file: Path | None = None
+    browser_max_requests: int = 30
+    browser_timeout_seconds: float = 15.0
+    budget_strategy: str = "coverage_first"
+    forecast_interval_seconds: int = 3600
 
 
 def _text(value: object, key: str, *, allow_empty: bool = False) -> str:
@@ -73,6 +85,13 @@ def _integer(value: object, key: str, minimum: int = 1) -> int:
     return value
 
 
+def _bounded_integer(value: object, key: str, minimum: int, maximum: int) -> int:
+    result = _integer(value, key, minimum)
+    if result > maximum:
+        raise ValueError(f"{key} must be <= {maximum}")
+    return result
+
+
 def _number(value: object, key: str, minimum: float, *, inclusive: bool = True) -> float:
     if type(value) not in (int, float):
         raise ValueError(f"{key} must be a finite number")
@@ -83,6 +102,13 @@ def _number(value: object, key: str, minimum: float, *, inclusive: bool = True) 
     if not math.isfinite(result) or result < minimum or (not inclusive and result == minimum):
         relation = ">=" if inclusive else ">"
         raise ValueError(f"{key} must be a finite number {relation} {minimum}")
+    return result
+
+
+def _bounded_number(value: object, key: str, minimum: float, maximum: float) -> float:
+    result = _number(value, key, minimum, inclusive=False)
+    if result > maximum:
+        raise ValueError(f"{key} must be <= {maximum}")
     return result
 
 
@@ -210,7 +236,9 @@ def load(path: str | Path, *, once: bool = False) -> Config:
     respect_robots = source.get("respect_robots", True)
     if not isinstance(respect_robots, bool):
         raise ValueError("source.respect_robots must be a boolean")
-    if provider == "booking_page" and max_requests < search_pages + 1 + int(respect_robots):
+    if provider == "booking_page" and not respect_robots:
+        raise ValueError("source.respect_robots must be true for the built-in booking_page provider; browser is not a robots bypass")
+    if provider == "booking_page" and max_requests < search_pages + 2:
         raise ValueError("source.max_requests must allow the subject page, search pages, and initial robots check when enabled")
     fetch_mode = _text(source.get("fetch_mode", "urllib"), "source.fetch_mode").lower()
     if fetch_mode not in {"urllib", "browser"}:
@@ -220,14 +248,22 @@ def load(path: str | Path, *, once: bool = False) -> Config:
     ).lower()
     if browser_wait_until not in _BROWSER_WAIT_UNTIL:
         raise ValueError("source.browser_wait_until must be commit, domcontentloaded, load or networkidle")
-    if provider == "booking_page" and fetch_mode == "browser" and not respect_robots:
-        raise ValueError("browser fetch mode requires respect_robots=true; it is not a robots bypass")
     interval_seconds = _integer(schedule.get("interval_seconds", 3600), "schedule.interval_seconds",
                                 MIN_REFRESH_SECONDS)
     refresh_interval_seconds = _integer(schedule.get("refresh_interval_seconds", interval_seconds),
                                         "schedule.refresh_interval_seconds", MIN_REFRESH_SECONDS)
     refresh_state_file = relative(paths.get("refresh_state_file", "refresh-state.json"),
                                   "paths.refresh_state_file")
+    discovery_offsets = source.get("discovery_date_offsets", [])
+    if not isinstance(discovery_offsets, list) or len(discovery_offsets) > 32:
+        raise ValueError("source.discovery_date_offsets must be an array of at most 32 offsets")
+    discovery_date_offsets = tuple(_bounded_integer(value, "source.discovery_date_offsets", 0, nights - 1)
+                                   for value in discovery_offsets)
+    if len(set(discovery_date_offsets)) != len(discovery_date_offsets):
+        raise ValueError("source.discovery_date_offsets must not contain duplicates")
+    budget_strategy = _text(source.get("budget_strategy", "coverage_first"), "source.budget_strategy")
+    if budget_strategy not in {"coverage_first", "balanced"}:
+        raise ValueError("source.budget_strategy must be coverage_first or balanced")
 
     return Config(
         profile=profile, url=url, provider=provider, provider_file=provider_file, provider_script=provider_script,
@@ -256,4 +292,26 @@ def load(path: str | Path, *, once: bool = False) -> Config:
         min_training_rows=_integer(model.get("min_training_rows", 8), "model.min_training_rows"),
         fetch_mode=fetch_mode, browser_wait_until=browser_wait_until,
         refresh_interval_seconds=refresh_interval_seconds, refresh_state_file=refresh_state_file,
+        robots_cache_seconds=_bounded_integer(source.get("robots_cache_seconds", 21600),
+                                              "source.robots_cache_seconds", 1, 86400),
+        robots_timeout_seconds=_bounded_number(source.get("robots_timeout_seconds", 10),
+                                               "source.robots_timeout_seconds", 0, 60),
+        robots_max_bytes=_bounded_integer(source.get("robots_max_bytes", 512000),
+                                           "source.robots_max_bytes", 1, 512000),
+        robots_max_redirects=_bounded_integer(source.get("robots_max_redirects", 3),
+                                               "source.robots_max_redirects", 0, 5),
+        discovery_date_offsets=discovery_date_offsets,
+        registry_freshness_seconds=_bounded_integer(source.get("registry_freshness_seconds", 604800),
+                                                     "source.registry_freshness_seconds", 1, 31536000),
+        observation_max_age_seconds=_bounded_integer(source.get("observation_max_age_seconds", 86400),
+                                                      "source.observation_max_age_seconds", 1, 31536000),
+        market_cache_file=relative(paths.get("market_cache_file", "market-cache.sqlite3"),
+                                   "paths.market_cache_file"),
+        browser_max_requests=_bounded_integer(source.get("browser_max_requests", 30),
+                                               "source.browser_max_requests", 1, 1000),
+        browser_timeout_seconds=_bounded_number(source.get("browser_timeout_seconds", 15),
+                                                 "source.browser_timeout_seconds", 0, 60),
+        budget_strategy=budget_strategy,
+        forecast_interval_seconds=_bounded_integer(schedule.get("forecast_interval_seconds", interval_seconds),
+                                                    "schedule.forecast_interval_seconds", 1, 31536000),
     )

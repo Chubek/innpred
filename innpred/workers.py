@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -85,6 +85,107 @@ def _stored_cycle(path: Path, cycle_id: str) -> dict | None:
     return document if document.get("cycle_id") == cycle_id else None
 
 
+def _cache_context(config: Config, horizon: list[str], guest_counts: list[int]) -> dict:
+    """Identify the acquisition request, not its changing occupancy input."""
+    return {
+        "provider": config.provider, "url": config.url,
+        "provider_file": str(config.provider_file) if config.provider_file else None,
+        "provider_script": str(config.provider_script) if config.provider_script else None,
+        "search_url_template": config.search_url_template, "property_type": config.property_type,
+        "latitude": config.latitude, "longitude": config.longitude, "radius_km": config.radius_km,
+        "currency": config.currency, "max_guests": config.max_guests,
+        "search_pages": config.search_pages, "max_pages": config.max_pages,
+        "max_requests": config.max_requests, "budget_strategy": config.budget_strategy,
+        "discovery_date_offsets": list(config.discovery_date_offsets),
+        "registry_freshness_seconds": config.registry_freshness_seconds,
+        "fetch_mode": config.fetch_mode, "respect_robots": config.respect_robots,
+        "user_agent": config.user_agent,
+        "horizon": list(horizon), "guest_counts": list(guest_counts),
+    }
+
+
+def _fresh_market(config: Config, horizon: list[str], guest_counts: list[int]) -> tuple[str, dict] | None:
+    """Find a compatible fresh archived acquisition; never silently revive stale offers."""
+    from .cache import MarketCache
+    from .provider import parse_timestamp
+
+    path = getattr(config, "market_cache_file", None)
+    if path is None or not Path(path).is_file():
+        return None
+    expected = _cache_context(config, horizon, guest_counts)
+    now = datetime.now(timezone.utc)
+    with MarketCache(path) as cache:
+        rows = cache.connection.execute(
+            "SELECT cycle_id, snapshot_json FROM cycles ORDER BY created_at DESC, rowid DESC"
+        )
+        for cycle_id, document in rows:
+            market = json.loads(document)
+            metadata = market.get("acquisition", {})
+            if metadata.get("cache_context") != expected or metadata.get("cache_reused"):
+                continue
+            # An errored or wholly unpriced acquisition is not a usable fallback.
+            if (market.get("errors") or market.get("status") not in {"ok", "partial"}
+                    or not market.get("quotes") or not market.get("nights")
+                    or not any(night.get("count", 0) > 0 for night in market["nights"])):
+                continue
+            try:
+                stamps = [parse_timestamp(metadata["acquired_at"]),
+                          parse_timestamp(metadata["completed_at"])] + [
+                    parse_timestamp(quote["retrieved_at"]) for quote in market["quotes"]
+                ]
+                ages = [(now - stamp).total_seconds() for stamp in stamps]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if all(0 <= age <= config.observation_max_age_seconds for age in ages):
+                for quote, age in zip(market["quotes"], ages[2:]):
+                    quote["age_seconds"] = age
+                return cycle_id, market
+    return None
+
+
+def _scraping_metrics(market: dict, *, cache_hit: bool, elapsed_ms: float) -> dict:
+    coverage = market.get("coverage", {})
+    discovery = coverage.get("discovery", {})
+    quotes = coverage.get("quotes", {})
+    http = quotes.get("http") or discovery.get("http") or {}
+    errors = market.get("errors", [])
+    categories = ({} if cache_hit else dict(Counter(str(item.get("code", "unknown"))
+                                                   for item in errors if isinstance(item, dict))))
+    rejected = coverage.get("rejected", {})
+    parser_rejected = quotes.get("quotes_rejected", {})
+    provider_rejected = sum(value for value in parser_rejected.values() if isinstance(value, int))
+    normalized_rejected = sum(value for key, value in rejected.items()
+                              if key != "invalid_candidate" and isinstance(value, int))
+    return {
+        "requests": 0 if cache_hit else http.get("requests", 0),
+        "request_budget": http.get("budget"),
+        "budget_exhausted": False if cache_hit else bool(http.get("budget_exhausted", False)),
+        "response_categories": categories,
+        "extraction_yield": {"properties": coverage.get("candidate_count", 0),
+                             "quotes": coverage.get("quote_count", 0)},
+        "parser_failures": sum(value for key, value in parser_rejected.items()
+                               if key.startswith("parser_") and isinstance(value, int)),
+        "cache_hits": int(cache_hit), "cache_misses": int(not cache_hit),
+        "stale_observations": coverage.get("staleness", {}).get("stale_observations", 0),
+        "rejected_quotes": normalized_rejected + provider_rejected,
+        "acquisition_duration_ms": round(elapsed_ms, 2),
+        "policy_decisions": market.get("acquisition_policy", {}),
+        "per_night": coverage.get("per_night", {}),
+    }
+
+
+def _policy_from_market(market: dict, fallback: dict) -> dict:
+    from .refresh import AcquisitionPolicyState
+
+    for item in market.get("errors", []):
+        code = item.get("code") if isinstance(item, dict) else None
+        state = {"rate_limited": "rate_limited", "policy_denied": "unauthorized",
+                 "challenge": "blocked"}.get(code)
+        if state:
+            return AcquisitionPolicyState(state, code).as_dict()
+    return fallback
+
+
 def _audit(config: Config, message: Envelope) -> _Response:
     from .util import atomic_json, read_json, signature
 
@@ -137,14 +238,21 @@ def _stage(name: str, config: Config, message: Envelope) -> list[_Response]:
                 **notice, "event": "cycle.done", "currency": output.get("currency"),
                 "forecast_nights": len(output.get("trace", [])),
                 "model_file": str(config.model_file),
+                "scraping_metrics": output["market"].get("scraping_metrics", {}),
+                "acquisition_policy": output["market"].get("acquisition_policy", {}),
             }),
-            ("supervisor", "cycle.done", notice),
+            ("supervisor", "cycle.done", {**notice,
+                "scraping_metrics": output["market"].get("scraping_metrics", {}),
+                "acquisition_policy": output["market"].get("acquisition_policy", {})}),
         ]
 
     horizon = payload["horizon"]
     guest_counts = payload["guest_counts"]
     occupancy = payload["occupancy"]
     context = {"horizon": horizon, "guest_counts": guest_counts, "occupancy": occupancy}
+    for field in ("acquisition_policy", "acquisition_started_at"):
+        if field in payload:
+            context[field] = payload[field]
 
     if name == "discovery":
         from .sources import discover
@@ -161,10 +269,32 @@ def _stage(name: str, config: Config, message: Envelope) -> list[_Response]:
             **context, "discovery": discovery, "quote_result": quote_result,
         })]
     if name == "normalizer":
+        from .cache import MarketCache
         from .market import normalize_market
+        from .refresh import AcquisitionPolicyState
 
-        market = normalize_market(payload["discovery"], payload["quote_result"],
-                                  config, horizon, guest_counts, occupancy)
+        path = getattr(config, "market_cache_file", None)
+        if path is not None:
+            with MarketCache(path) as cache:
+                market = cache.read_cycle(cycle_id)
+        else:
+            market = None
+        if market is None:
+            market = normalize_market(payload["discovery"], payload["quote_result"],
+                                      config, horizon, guest_counts, occupancy)
+            acquired_at = context.get("acquisition_started_at", _now())
+            try:
+                elapsed = max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(acquired_at)).total_seconds() * 1000)
+            except (ValueError, TypeError):
+                elapsed = 0.0
+            fallback = context.get("acquisition_policy") or AcquisitionPolicyState("permitted", "acquisition_started").as_dict()
+            market["acquisition_policy"] = _policy_from_market(market, fallback)
+            market["acquisition"] = {"acquired_at": acquired_at, "completed_at": _now(), "cache_reused": False,
+                                     "cache_context": _cache_context(config, horizon, guest_counts)}
+            market["scraping_metrics"] = _scraping_metrics(market, cache_hit=False, elapsed_ms=elapsed)
+            if path is not None:
+                with MarketCache(path) as cache:
+                    cache.write_cycle(cycle_id, market)
         return [("trainer", "market.snapshot", {**context, "market": market})]
 
     market = payload["market"]
@@ -189,6 +319,10 @@ def _stage(name: str, config: Config, message: Envelope) -> list[_Response]:
 def _report_error(client: BusClient, name: str, message: Envelope, exc: Exception) -> None:
     detail = {"worker": name, "topic": message.topic,
               "error_type": type(exc).__name__, "error": str(exc)}
+    if message.payload.get("acquisition_policy"):
+        detail["acquisition_policy"] = message.payload["acquisition_policy"]
+    if getattr(exc, "code", None):
+        detail["error_code"] = exc.code
     try:
         client.note("worker.error", message.cycle_id, status="error", detail=detail)
     finally:
@@ -265,11 +399,17 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
                                 state = latest_state
                             else:
                                 state = _read_occupancy(config)
-                            responses = [("discovery", "cycle.start", {
+                            context = {
                                 "occupancy": state,
                                 "horizon": message.payload.get("horizon") or horizon_dates(config.start_date, config.nights),
                                 "guest_counts": message.payload.get("guest_counts") or list(config.guest_counts),
-                            })]
+                                "acquisition_policy": message.payload.get("acquisition_policy", {}),
+                                "acquisition_started_at": message.payload.get("acquisition_started_at", _now()),
+                            }
+                            if "cached_market" in message.payload:
+                                responses = [("trainer", "market.snapshot", {**context, "market": message.payload["cached_market"]})]
+                            else:
+                                responses = [("discovery", "cycle.start", context)]
                             baseline = state
                         else:
                             responses = _stage(name, config, message)
@@ -293,6 +433,12 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
                     cached[cycle_id] = responses
                     if len(cached) > _REPLAY_LIMIT:
                         cached.popitem(last=False)
+                if name == "normalizer" and responses:
+                    market = responses[0][2].get("market", {})
+                    client.note("scraping.metrics", cycle_id, status=market.get("status", status), detail={
+                        "metrics": market.get("scraping_metrics", {}),
+                        "acquisition_policy": market.get("acquisition_policy", {}),
+                    })
                 client.note("worker.handled", cycle_id, status=status, detail={
                     "topic": topic, "message_id": message.message_id,
                     "elapsed_ms": round((monotonic() - started) * 1000, 2),

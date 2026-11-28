@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from innpred.cache import MarketCache
 from innpred.config import load
+from innpred.http import FetchResult
 from innpred.market import normalize_market
-from innpred.sources import discover, fetch_quotes
+from innpred.sources import _budget_plan, _candidate, _url_key, discover, fetch_quotes
 
 from conftest import write_json, write_profile
 
@@ -177,9 +182,11 @@ def _booking_pages() -> tuple[str, str]:
         "geo": {"latitude": 40.731, "longitude": -73.99}, "maxGuests": 4,
         "offers": [
             {"checkin": "2030-06-14", "checkout": "2030-06-15", "guests": 2,
-             "price": 100.0, "priceCurrency": "USD", "available": True, "maxGuests": 4},
+             "price": 100.0, "priceCurrency": "USD", "available": True, "maxGuests": 4,
+             "price_semantics": "nightly_room", "tax_included": True, "fees_included": True},
             {"checkin": "2030-06-15", "checkout": "2030-06-16", "guests": 3,
-             "price": 150.0, "priceCurrency": "USD", "available": True, "maxGuests": 4},
+             "price": 150.0, "priceCurrency": "USD", "available": True, "maxGuests": 4,
+             "price_semantics": "nightly_room", "tax_included": True, "fees_included": True},
         ],
     }
     near_two = {
@@ -187,7 +194,8 @@ def _booking_pages() -> tuple[str, str]:
         "url": "https://www.booking.com/hotel/us/near-two.html",
         "geo": {"latitude": 40.732, "longitude": -73.99}, "maxGuests": 2,
         "offers": {"checkin": "2030-06-14", "checkout": "2030-06-15", "guests": 2,
-                   "price": 200.0, "priceCurrency": "USD", "available": True, "maxGuests": 2},
+                   "price": 200.0, "priceCurrency": "USD", "available": True, "maxGuests": 2,
+                   "price_semantics": "nightly_room", "tax_included": True, "fees_included": True},
     }
     far = {"@context": "https://schema.org", "@type": "Hostel", "name": "Wrong Type",
            "url": "https://www.booking.com/hotel/us/wrong.html",
@@ -224,12 +232,13 @@ def test_booking_discovery_and_quotes_with_injected_fetch(tmp_path: Path):
     }
     assert discovery["coverage"]["properties_rejected"]["type_mismatch"] == 1
     search_urls = [url for url in discovery["fetched_urls"] if "searchresults" in url]
-    assert len(search_urls) == 2
+    assert len(search_urls) == 4
     assert "checkin=2030-06-14" in search_urls[0]
     assert "checkout=2030-06-15" in search_urls[0]
     assert "group_adults=2" in search_urls[0]
     assert "offset=0" in search_urls[0]
-    assert "offset=25" in search_urls[1]
+    assert "checkin=2030-06-15" in search_urls[1]
+    assert "offset=25" in search_urls[2]
     assert discovery["fetched_urls"][0] == "https://www.booking.com/robots.txt"
 
     quotes = fetch_quotes(config, discovery, ["2030-06-14", "2030-06-15"], [2, 3], fetch)
@@ -294,3 +303,145 @@ def test_robots_failure_is_fail_closed(tmp_path: Path, robots: str):
     assert result["candidates"] == []
     assert result["errors"]
     assert all(url == "https://www.booking.com/robots.txt" for url in requested)
+
+
+def test_representative_dates_include_later_only_property_and_registry(tmp_path: Path):
+    config = replace(load(_booking_profile(tmp_path, search_pages=1)), nights=5,
+                     guest_counts=(2, 2, 2, 2, 2), max_requests=15)
+    own, _ = _booking_pages()
+    later = (Path(__file__).parent / "fixtures/discovery/late-property.html").read_text(encoding="utf-8")
+    searches = []
+
+    def fetch(url):
+        if url.endswith("/robots.txt"):
+            return "User-agent: *\nAllow: /\n"
+        if "/hotel/us/own.html" in url:
+            return own
+        if "searchresults" in url:
+            day = parse_qs(urlsplit(url).query)["checkin"][0]
+            searches.append(day)
+            return later if day == "2030-06-18" else "<html></html>"
+        raise AssertionError(url)
+
+    first = discover(config, fetch)
+    assert searches == ["2030-06-14", "2030-06-16", "2030-06-18"]
+    assert len(first["candidates"]) == 1
+    assert first["coverage"]["complete"] is False
+    assert first["coverage"]["properties_verified"] == 1
+    assert first["candidates"][0]["provenance"]["distance"] == "haversine"
+    searches.clear()
+
+    def empty_fetch(url):
+        if "searchresults" in url:
+            return "<html></html>"
+        return fetch(url)
+
+    second = discover(config, empty_fetch)
+    assert second["coverage"]["properties_registry_retained"] == 1
+    assert second["candidates"][0]["registry_retained"] is True
+    expired = replace(config, registry_freshness_seconds=0)
+    third = discover(expired, empty_fetch)
+    assert third["candidates"] == []
+
+
+def test_quote_budget_first_round_covers_horizon_before_depth(tmp_path: Path):
+    config = replace(load(_booking_profile(tmp_path, search_pages=2)), nights=4,
+                     guest_counts=(2, 2, 2, 2), max_requests=6)
+    discovery = {"source": {}, "candidates": [{"property_id": "one", "url":
+                  "https://www.booking.com/hotel/us/one.html", "property_type": "Hotel", "max_guests": 4}],
+                 "coverage": {"http": {"requests": 1}}}
+    requested = []
+
+    def fetch(url):
+        requested.append(url)
+        if url.endswith("/robots.txt"):
+            return "User-agent: *\nAllow: /\n"
+        return "<html></html>"
+
+    days = ["2030-06-14", "2030-06-15", "2030-06-16", "2030-06-17"]
+    result = fetch_quotes(config, discovery, days, [2] * 4, fetch)
+    searches = [url for url in requested if "searchresults" in url]
+    assert [parse_qs(urlsplit(url).query)["checkin"][0] for url in searches] == days
+    assert all("offset=0" in url for url in searches)
+    assert result["coverage"]["http"]["requests"] == 6
+    assert result["coverage"]["http"]["budget_exhausted"] is True
+    assert all(result["coverage"]["per_night"][day]["budget_omissions"] > 0 for day in days)
+    assert result["coverage"]["nights_priced"] == 0
+
+
+def test_registry_expiry_and_refiltering_are_conservative(tmp_path: Path):
+    config = replace(load(_booking_profile(tmp_path, search_pages=1)), registry_freshness_seconds=60)
+    stamp = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    with MarketCache(config.market_cache_file) as cache:
+        cache.put_property({"property_id": "old", "name": "Old", "url": "https://www.booking.com/hotel/us/old.html",
+                            "property_type": "Hotel", "latitude": 40.731, "longitude": -73.99,
+                            "max_guests": 4, "source": "booking_page"}, stamp, {"type": "fixture"})
+    own, _ = _booking_pages()
+    def fetch(url):
+        if url.endswith("/robots.txt"):
+            return "User-agent: *\nAllow: /\n"
+        if "/hotel/us/own.html" in url:
+            return own
+        return "<html></html>"
+    assert discover(config, fetch)["candidates"] == []
+
+
+def test_url_identity_and_geography_capacity_fail_closed(tmp_path: Path):
+    config = load(_booking_profile(tmp_path, search_pages=1))
+    assert _url_key("https://booking.com/hotel/us/a.en-gb.html?x=1") == _url_key(
+        "https://www.booking.com/hotel/us/a.fr.html?x=2")
+    base = {"name": "A", "url": "https://www.booking.com/hotel/us/a.html", "property_type": "Hotel",
+            "latitude": 40.731, "longitude": -73.99, "max_guests": 4}
+    for patch, reason in [({"latitude": float("nan")}, "missing_or_invalid_distance"),
+                          ({"longitude": 181}, "missing_or_invalid_distance"),
+                          ({"max_guests": 0}, "invalid_capacity"),
+                          ({"property_type": "Hostel"}, "type_mismatch")]:
+        candidate, rejected = _candidate(dict(base, **patch), config, (40.73, -73.99), "Hotel",
+                                         source="booking_page", base=config.url)
+        assert candidate is None and rejected == reason
+
+
+def test_budget_plan_retries_redirects_and_reservations(tmp_path: Path):
+    config = replace(load(_booking_profile(tmp_path, search_pages=1)), nights=4,
+                     guest_counts=(2, 2, 2, 2), max_requests=7, retry_attempts=1)
+    plan = _budget_plan(config)
+    assert plan["policy_reserve"] == 2 and plan["initial_quote_reserve"] == 4
+    balanced = _budget_plan(replace(config, budget_strategy="balanced"))
+    assert balanced["discovery_reserve"] == 1 and balanced["initial_quote_reserve"] == 3
+    own, _ = _booking_pages()
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        if url.endswith("/robots.txt"):
+            return "User-agent: *\nAllow: /\n"
+        if url.endswith("/hotel/us/own.html"):
+            return FetchResult("", url, 302, {"Location": "/hotel/us/alias.html"})
+        if url.endswith("/hotel/us/alias.html"):
+            return own
+        if "searchresults" in url:
+            raise OSError("synthetic timeout")
+        raise AssertionError(url)
+
+    result = discover(replace(config, max_requests=9, budget_strategy="balanced"), fetch)
+    assert len(calls) == 5  # robots, source, redirect hop, and two retry attempts
+    assert result["coverage"]["http"]["requests"] == len(calls)
+    assert len(calls) <= 9
+    assert result["errors"][-1]["stage"] == "search"
+
+
+def test_conflicting_same_url_ids_are_not_admitted(tmp_path: Path):
+    config = replace(load(_booking_profile(tmp_path, search_pages=1)), discovery_date_offsets=(0,))
+    own, _ = _booking_pages()
+    records = [{"@type": "Hotel", "name": "Same", "property_id": ident,
+                "url": "https://www.booking.com/hotel/us/same.html", "maxGuests": 4,
+                "geo": {"latitude": 40.731, "longitude": -73.99}} for ident in ("a", "b")]
+    def fetch(url):
+        if url.endswith("/robots.txt"):
+            return "User-agent: *\nAllow: /\n"
+        if "/hotel/us/own.html" in url:
+            return own
+        return _jsonld({"@type": "ItemList", "itemListElement": records})
+    result = discover(config, fetch)
+    assert result["candidates"] == []
+    assert result["coverage"]["properties_rejected"]["identity_conflict"] == 1

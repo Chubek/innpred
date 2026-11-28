@@ -14,9 +14,9 @@ from uuid import uuid4
 from .blotter import Blotter
 from .config import Config
 from .messaging import BusClient, broker_main
-from .refresh import RefreshGate
+from .refresh import AcquisitionPolicyState, RefreshGate
 from .util import atomic_json, horizon_dates, read_json, signature
-from .workers import WORKERS, worker_main
+from .workers import WORKERS, _fresh_market, _now, _scraping_metrics, worker_main
 
 _RESTART_LIMIT = 3
 _SHUTDOWN_SECONDS = 3.0
@@ -163,7 +163,27 @@ def run(config: Config) -> int:
             gate = RefreshGate(state, config.refresh_interval_seconds)
             if config.once:
                 decision = gate.due()
-                if not decision.allowed:
+                horizon = horizon_dates(config.start_date, config.nights)
+                if not decision.allowed and _fresh_market(config, horizon, list(config.guest_counts)) is None:
+                    policy = decision.policy_state().as_dict()
+                    # No worker topology is needed, but the deferral remains durable and visible.
+                    from .messaging import Envelope
+                    from .workers import _audit
+
+                    cycle_id = uuid4().hex
+                    config.blotter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    blotter = Blotter(config.blotter_dir)
+                    try:
+                        blotter.append({"sender": "supervisor", "event": "refresh.deferred",
+                                        "cycle_id": cycle_id, "status": policy["status"],
+                                        "created_at": _now(), "detail": policy})
+                    finally:
+                        blotter.close()
+                    _audit(config, Envelope("supervisor", "auditor", "audit.record", {
+                        "event": "acquisition.deferred", "status": policy["status"],
+                        "acquisition_policy": policy,
+                        "scraping_metrics": {"cache_hits": 0, "cache_misses": 1},
+                    }, cycle_id, uuid4().hex, _now()))
                     _report(f"live refresh deferred for {decision.retry_after:.0f}s "
                             f"(minimum {config.refresh_interval_seconds}s)")
                     return 0
@@ -195,6 +215,9 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
     waiting: _Cycle | None = None
     check: _OccupancyCheck | None = None
     status = 0
+    deferred_once: str | None = None
+    deferred_started = 0.0
+    deferred_record: dict = {}
     # Two fetching stages each have a request budget; allow for retries and pacing.
     cycle_timeout = 120.0 + 4 * config.max_requests * (1 + config.retry_attempts) * (
         config.timeout_seconds + config.request_delay_seconds + 1.0
@@ -212,6 +235,9 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                                  pending.cycle_id)
                 if active is not None and active.failure is None:
                     active.start(bus, checkpoint)
+                if deferred_once is not None:
+                    # The old generation may have died before persisting this record.
+                    bus.send("auditor", "audit.record", deferred_record, deferred_once)
             while True:
                 now = time.monotonic()
                 stop_at = stop_deadline()
@@ -244,6 +270,9 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                     # Tear down the entire generation before using its last atomic
                     # stage checkpoint; no old workers may write to it after replay.
                     break
+                if deferred_once is not None and now - deferred_started >= _FAILURE_AUDIT_TIMEOUT:
+                    _report(f"deferred acquisition audit for {deferred_once} timed out")
+                    return 1
                 for pending, timeout in ((active, cycle_timeout), (check, _OCCUPANCY_TIMEOUT)):
                     if pending is None:
                         continue
@@ -255,59 +284,77 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         _report(f"cycle or occupancy check {pending.cycle_id} timed out")
                         return 1
                 if stop_at is None:
-                    refresh_due, retry_after = True, 0.0
-                    if gate is not None:
-                        decision = gate.due()
-                        refresh_due, retry_after = decision.allowed, decision.retry_after
-                        if not refresh_due and config.once:
-                            _report(f"live refresh deferred for {retry_after:.0f}s "
-                                    f"(minimum {config.refresh_interval_seconds}s)")
-                            return 0
                     if active is None and waiting is not None:
-                        if gate is not None and not waiting.claimed:
+                        horizon = horizon_dates(config.start_date, config.nights)
+                        guests = list(config.guest_counts)
+                        waiting.payload.update(horizon=horizon, guest_counts=guests)
+                        # Reuse is independent of occupancy; the trainer sees the new state.
+                        hit = _fresh_market(config, horizon, guests) if gate is not None else None
+                        if hit is not None:
+                            from .cache import MarketCache
+
+                            source_cycle, cached_market = hit
+                            decision = gate.due()
+                            policy = decision.policy_state().as_dict()
+                            market = dict(cached_market)
+                            market["acquisition"] = {**cached_market["acquisition"], "cache_reused": True,
+                                                     "source_cycle_id": source_cycle}
+                            market["acquisition_policy"] = policy
+                            market["scraping_metrics"] = _scraping_metrics(market, cache_hit=True, elapsed_ms=0)
+                            with MarketCache(config.market_cache_file) as cache:
+                                cache.write_cycle(waiting.cycle_id, market)
+                            waiting.payload.update(cached_market=market, acquisition_policy=policy)
+                            waiting.claimed = True
+                            bus.note("scraping.metrics", waiting.cycle_id, status=market["status"], detail={
+                                "metrics": market["scraping_metrics"], "acquisition_policy": policy})
+                        elif gate is not None and not waiting.claimed:
                             claim = gate.claim(waiting.cycle_id)
+                            policy = claim.policy_state().as_dict()
+                            waiting.payload["acquisition_policy"] = policy
                             if not claim.allowed:
-                                bus.note("refresh.deferred", waiting.cycle_id, status="deferred",
-                                         detail={"retry_after_seconds": claim.retry_after,
-                                                  "reason": claim.reason})
+                                bus.note("refresh.deferred", waiting.cycle_id, status=policy["status"], detail=policy)
+                                deferred_record = {"event": "acquisition.deferred",
+                                                   "status": policy["status"], "acquisition_policy": policy,
+                                                   "scraping_metrics": {"cache_hits": 0, "cache_misses": 1}}
+                                bus.send("auditor", "audit.record", deferred_record, waiting.cycle_id)
                                 if config.once:
-                                    _report(f"live refresh deferred for {claim.retry_after:.0f}s")
-                                    return 0
-                                last_signature = waiting.occupancy_signature
-                                baseline = waiting.payload["occupancy"]
+                                    _report(f"live refresh deferred for {claim.retry_after:.0f}s ({claim.reason})")
+                                    deferred_once = waiting.cycle_id
+                                    deferred_started = now
+                                # Keep the old baseline so a changed occupancy is retried.
                                 waiting = None
-                                refresh_due, retry_after = False, claim.retry_after
+                                next_poll = now + min(config.poll_seconds, max(claim.retry_after, 0.01))
                             else:
                                 waiting.claimed = True
                         else:
                             waiting.claimed = True
+                            waiting.payload["acquisition_policy"] = AcquisitionPolicyState(
+                                "permitted", "offline_provider").as_dict()
                         if waiting is not None:
                             active, waiting = waiting, None
-                            active.payload.update(horizon=horizon_dates(config.start_date, config.nights),
-                                                  guest_counts=list(config.guest_counts))
+                            active.payload.setdefault("acquisition_started_at", _now())
                             active.start(bus, checkpoint)
                             baseline = active.payload["occupancy"]
-                    # An accepted occupancy snapshot is queued behind the active
-                    # cycle. Do not send another check that could replace it.
-                    if waiting is None and check is None and (not config.once or active is None):
-                        # Startup must reserve a forced cycle even if the
-                        # worker replies occupancy.unchanged.
+                    # Forecast scheduling and occupancy polling do not depend on the scrape gate.
+                    if deferred_once is None and waiting is None and check is None and (not config.once or active is None):
                         forced = startup_pending or now >= next_tick
-                        if refresh_due and (forced or now >= next_poll):
+                        if forced or now >= next_poll:
                             check = _OccupancyCheck(uuid4().hex, forced, now)
                             bus.send("occupancy", "tick" if forced else "poll", {"baseline": baseline}, check.cycle_id)
                             startup_pending = False
                             if forced:
-                                next_tick = now + config.interval_seconds
+                                next_tick = now + getattr(config, "forecast_interval_seconds", config.interval_seconds)
                             next_poll = now + config.poll_seconds
-                        elif not refresh_due:
-                            wait = max(retry_after, 0.01)
-                            next_tick = now + wait
-                            next_poll = now + min(config.poll_seconds, wait)
 
                 notice = bus.receive()
                 if notice is None:
                     continue
+                if (deferred_once == notice.cycle_id and notice.sender == "auditor"
+                        and notice.topic == "cycle.audited" and notice.payload.get("event") == "acquisition.deferred"):
+                    return 0
+                if deferred_once == notice.cycle_id and notice.topic == "cycle.error":
+                    _report(f"deferred acquisition audit failed: {notice.payload}")
+                    return 1
                 pending = (check if check and notice.cycle_id == check.cycle_id else
                            active if active and notice.cycle_id == active.cycle_id else None)
                 if pending is None:
@@ -353,6 +400,9 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         check = None
                     continue
                 if notice.sender == "publisher" and notice.topic == "cycle.done":
+                    bus.note("scraping.summary", active.cycle_id, status=notice.payload.get("status", "ok"),
+                             detail={"metrics": notice.payload.get("scraping_metrics", {}),
+                                     "acquisition_policy": notice.payload.get("acquisition_policy", {})})
                     active.done = True
                 elif audit_event == "cycle.done":
                     active.audited = True

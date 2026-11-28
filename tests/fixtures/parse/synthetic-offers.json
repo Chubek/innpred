@@ -1,0 +1,11 @@
+{
+  "_fixture_origin": "synthetic; not an authorized captured page",
+  "@type": "Hotel",
+  "name": "Example Hotel",
+  "url": "/hotel/us/example.html",
+  "offers": [
+    {"checkin": "2030-06-14", "checkout": "2030-06-15", "guests": 2,
+     "currency": "EUR", "available": true, "price": "1.234,56 €",
+     "locale": "de-DE", "price_semantics": "total_stay", "tax_included": true, "fees_included": true}
+  ]
+}

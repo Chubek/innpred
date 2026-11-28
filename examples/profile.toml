@@ -14,12 +14,23 @@ max_requests = 30
 request_delay_seconds = 3.0
 retry_attempts = 2
 timeout_seconds = 15.0
-respect_robots = true
+respect_robots = true  # Required for the built-in provider; not a grant of authorization.
+discovery_date_offsets = [0, 3, 6]  # Bounded representative nights; not exhaustive.
+budget_strategy = "coverage_first"
+registry_freshness_seconds = 604800
+observation_max_age_seconds = 86400
+robots_cache_seconds = 21600
+robots_timeout_seconds = 10
+robots_max_bytes = 512000
+robots_max_redirects = 3
 user_agent = "InnPRED (operator contact: pricing@example.invalid)"
 currency = "USD"
 # Optional embedded-browser transport for authorized JS-rendered public pages:
 # fetch_mode = "browser"  # requires pip install -e '.[browser]' && playwright install chromium
 # browser_wait_until = "domcontentloaded"
+# browser_timeout_seconds = 15
+# browser_max_requests = 30
+# Browser blocks subordinate resources, including scripts; some pages cannot render.
 # Browser mode requires respect_robots = true and still stops on WAF/CAPTCHA challenges.
 
 [forecast]
@@ -30,6 +41,7 @@ nights = 7
 [schedule]
 interval_seconds = 3600
 refresh_interval_seconds = 1800
+forecast_interval_seconds = 3600  # Forecast from a fresh matching cache when available.
 poll_seconds = 5
 
 [paths]
@@ -40,6 +52,7 @@ audit_file = "audit-live.json"
 model_file = "model-live.json"
 blotter_dir = "/dev/shm/innpred"
 refresh_state_file = "refresh-state.json"
+market_cache_file = "market-cache-live.sqlite3"
 
 [model]
 # history_file = "authorized-history.json"

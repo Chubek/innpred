@@ -28,6 +28,9 @@ refresh-state.json*
 events.jsonl*
 cycle-state.json*
 cycle-commit.json*
+occupancy-events-cursor.json*
+occupancy-events.jsonl*
+audit-backups/
 *.pending.json
 *.stage.json
 

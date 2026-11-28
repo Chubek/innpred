@@ -21,7 +21,7 @@ from .config import Config
 from .http import (
     HOSTS, BudgetExhaustedError, ChallengeError, FetchError, FetchResult,
     InvalidResponseError, PolicyError, TransientTransportError, _NoRedirect,
-    booking_url, is_challenge, is_challenge_url,
+    booking_url, is_challenge, is_challenge_url, require_authorization,
 )
 
 _PLAYWRIGHT_HINT = (
@@ -140,6 +140,7 @@ class BrowserFetch:
             raise PolicyError("sign-in required; public requests stopped")
         if urlsplit(url).path.rstrip("/").casefold() == "/robots.txt":
             return self._robots(url)
+        require_authorization(self.config)
         if self._context is None:
             raise FetchError("embedded browser is not started")
         return self._navigate(url)
@@ -246,7 +247,8 @@ class BrowserFetch:
                 if is_challenge_url(location):
                     raise ChallengeError("access challenge; further requests stopped", status=status)
                 return FetchResult(text="", url=url, status=status, headers=headers, size=0,
-                                   retrieved_at=datetime.now(timezone.utc).isoformat())
+                                   retrieved_at=datetime.now(timezone.utc).isoformat(),
+                                   live_evidence_level=getattr(self.config, "live_evidence_level", "synthetic_only"))
             effective = booking_url(page.url)
             if effective != url:
                 raise PolicyError("browser navigation escaped the checked document URL")
@@ -254,7 +256,8 @@ class BrowserFetch:
                 # Preserve status and headers for PublicHTTP's common classification.
                 return FetchResult(text=response_body, url=effective, status=status, headers=headers,
                                    size=len(response_body.encode("utf-8")),
-                                   retrieved_at=datetime.now(timezone.utc).isoformat())
+                                   retrieved_at=datetime.now(timezone.utc).isoformat(),
+                                   live_evidence_level=getattr(self.config, "live_evidence_level", "synthetic_only"))
             content = page.content()
             if len(content.encode("utf-8")) > 4_000_000:
                 raise InvalidResponseError("browser response too large")
@@ -283,7 +286,8 @@ class BrowserFetch:
                 raise ChallengeError("access challenge; further requests stopped", status=status)
             return FetchResult(text=content, url=effective, status=status, headers=headers,
                                size=len(content.encode("utf-8")),
-                               retrieved_at=datetime.now(timezone.utc).isoformat())
+                               retrieved_at=datetime.now(timezone.utc).isoformat(),
+                               live_evidence_level=getattr(self.config, "live_evidence_level", "synthetic_only"))
         except FetchError:
             raise
         except Exception as exc:

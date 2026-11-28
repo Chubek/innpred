@@ -10,8 +10,8 @@ import pytest
 
 from innpred.blotter import Blotter
 from innpred.journal import EventJournal, redact
-from innpred.messaging import DedupCache, broker_main
-from innpred.runtime import _Cycle
+from innpred.messaging import DedupCache, Envelope, MessageJournal, broker_main
+from innpred.runtime import _Cycle, _accept_cycle
 
 from conftest import write_json, write_profile
 
@@ -97,6 +97,106 @@ def test_restored_cycle_replays_from_durable_stage_checkpoint(tmp_path: Path):
     assert (recipient, topic, cycle_id) == ("scraper", "discovery.result", "c1")
     assert payload["attempt"] == 2 and payload["_checkpoint"] == str(checkpoint)
     assert payload["horizon"] == ["2030-06-14"]
+
+
+def test_occupancy_transient_reversal_triggers_with_latest_state(tmp_path: Path):
+    from types import SimpleNamespace
+    from innpred.workers import _occupancy_poll
+
+    baseline = {"reservations": 2, "occupied_rooms": 2, "empty_rooms": 8, "guests": 0}
+    changed = {**baseline, "occupied_rooms": 3}
+    write_json(tmp_path / "occupancy.json", baseline)
+    events = tmp_path / "occupancy.jsonl"
+    events.write_text(json.dumps(changed) + "\n" + json.dumps(baseline) + "\n")
+    config = SimpleNamespace(occupancy_file=tmp_path / "occupancy.json", logistics_script=None,
+                             occupancy_events_file=events, occupancy_events_cursor_file=tmp_path / "cursor.json",
+                             reservations_trigger=1, occupied_rooms_trigger=1, empty_rooms_trigger=1)
+    latest, changed_event, cursor = _occupancy_poll(config, baseline)
+    assert latest == baseline and changed_event and cursor["offset"] == events.stat().st_size
+    assert not config.occupancy_events_cursor_file.exists()
+    assert _occupancy_poll(config, baseline) == (latest, changed_event, cursor)
+
+
+def test_event_cursor_advances_only_after_cycle_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from innpred import commit, occupancy
+
+    cursor_file = tmp_path / "cursor.json"
+    cursor = {"version": 1, "device": 1, "inode": 2, "offset": 3, "anchor": "0" * 64}
+    cycle = _Cycle("c1", {"occupancy_cursor": cursor}, "sig")
+    config = SimpleNamespace(occupancy_events_cursor_file=cursor_file)
+    def fail(*args):
+        raise OSError("commit failed")
+    monkeypatch.setattr(commit, "commit_cycle", fail)
+    with pytest.raises(OSError):
+        _accept_cycle(config, cycle)
+    assert not cursor_file.exists()
+    calls = []
+    monkeypatch.setattr(commit, "commit_cycle", lambda *_: calls.append("output"))
+    actual = occupancy.commit_cursor
+    def cursor_commit(path, value):
+        assert calls == ["output"]
+        calls.append("cursor")
+        return actual(path, value)
+    monkeypatch.setattr(occupancy, "commit_cursor", cursor_commit)
+    _accept_cycle(config, cycle)
+    assert calls == ["output", "cursor"]
+    assert json.loads(cursor_file.read_text()) == cursor
+
+
+def test_message_journal_enqueue_replay_and_recipient_ack(tmp_path: Path):
+    path = tmp_path / "messages.sqlite3"
+    first = Envelope("alpha", "beta", "work", {"value": 1}, "cycle", "mid", "now")
+    journal = MessageJournal(path)
+    assert journal.enqueue(first)
+    assert not journal.enqueue(first)
+    assert not journal.ack("mid", "gamma")
+    journal.close()
+    journal = MessageJournal(path)
+    assert journal.pending() == [first]
+    assert journal.ack("mid", "beta")
+    assert not journal.ack("mid", "beta")
+    journal.close()
+    journal = MessageJournal(path)
+    assert journal.pending() == []
+    assert not journal.enqueue(first)  # acknowledged tombstone suppresses retries
+    journal.close()
+
+
+def test_message_journal_replays_even_if_dedup_already_recorded(tmp_path: Path):
+    ctx = mp.get_context("spawn")
+    path, dedup = tmp_path / "inbox.sqlite3", tmp_path / "dedup.sqlite3"
+    message = Envelope("alpha", "beta", "work", {}, "cycle", "id", "now")
+    journal = MessageJournal(path)
+    journal.enqueue(message)
+    journal.close()
+    cache = DedupCache(dedup)
+    cache.add(message.message_id, 1.0)
+    cache.close()
+    ingress, inbox, stop = ctx.Queue(), ctx.Queue(), ctx.Event()
+    broker = ctx.Process(target=broker_main, args=(ingress, {"beta": inbox}, tmp_path / "bus", stop),
+                         kwargs={"dedup_path": dedup, "message_journal_file": path})
+    broker.start()
+    try:
+        assert Envelope.from_dict(inbox.get(timeout=10)) == message
+        # Duplicate ingress in this generation must not produce another delivery.
+        ingress.put(message.to_dict())
+        from queue import Empty
+        with pytest.raises(Empty):
+            inbox.get(timeout=0.5)
+    finally:
+        stop.set()
+        broker.join(10)
+        if broker.is_alive():
+            broker.terminate()
+            broker.join()
+        for queue in (ingress, inbox):
+            queue.cancel_join_thread()
+            queue.close()
+    assert broker.exitcode == 0
+    journal = MessageJournal(path)
+    assert journal.pending() == [message]  # routing alone is not acknowledgement
+    journal.close()
 
 
 def test_dedup_cache_persists_across_restarts(tmp_path: Path):

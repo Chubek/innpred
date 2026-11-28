@@ -5,7 +5,7 @@ import math
 import re
 import tomllib
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from string import Formatter
 from urllib.parse import urlsplit
@@ -83,6 +83,24 @@ class Config:
     hook_writable_paths: tuple[Path, ...] = ()
     require_quote_timestamp: bool = False
     browser_allow_scripts: bool = False
+    authorization_confirmed: bool = False
+    compatibility_capture_dir: Path | None = None
+    live_evidence_level: str = "synthetic_only"
+    currency_conversions: tuple[dict, ...] = ()
+    convert_currencies: bool = False
+    occupancy_events_file: Path | None = None
+    occupancy_events_cursor_file: Path | None = None
+    message_journal_file: Path | None = None
+    hook_allowed_site_packages: tuple[str, ...] = ()
+    hook_network: bool = False
+    hook_uid: int | None = None
+    audit_backup_dir: Path | None = None
+    audit_retention_days: int = 0
+    event_journal_retention_days: int = 0
+    backtest_folds: int = 5
+    backtest_min_training_rows: int = 8
+    canonical_output_db: Path | None = None
+    coverage_strategy: str = "coverage_first"
 
 
 def _text(value: object, key: str, *, allow_empty: bool = False) -> str:
@@ -189,6 +207,78 @@ def load(path: str | Path, *, once: bool = False) -> Config:
             raise ValueError(f"{key} must be an array of at most 32 paths")
         return tuple(relative(item, key) for item in value)
 
+    def currency_conversions(value: object) -> tuple[dict, ...]:
+        key = "source.currency_conversions"
+        if not isinstance(value, list):
+            raise ValueError(f"{key} must be an array of conversion tables")
+        result = []
+        pairs = set()
+        for entry in value:
+            if not isinstance(entry, dict) or set(entry) != {"from", "to", "rate", "as_of", "source"}:
+                raise ValueError(f"{key} entries must contain exactly from, to, rate, as_of, source")
+            origin = _text(entry["from"], f"{key}.from").upper()
+            target = _text(entry["to"], f"{key}.to").upper()
+            if not re.fullmatch(r"[A-Z]{3}", origin) or not re.fullmatch(r"[A-Z]{3}", target) or origin == target:
+                raise ValueError(f"{key} requires distinct three-letter currencies")
+            if (origin, target) in pairs:
+                raise ValueError(f"{key} must not contain duplicate currency pairs")
+            pairs.add((origin, target))
+            rate = _number(entry["rate"], f"{key}.rate", 0, inclusive=False)
+            as_of = entry["as_of"]
+            if isinstance(as_of, datetime):
+                timestamp = as_of
+            elif isinstance(as_of, str):
+                try:
+                    timestamp = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise ValueError(f"{key}.as_of must be a timezone-aware ISO timestamp") from exc
+            else:
+                raise ValueError(f"{key}.as_of must be a timezone-aware ISO timestamp")
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError(f"{key}.as_of must be a timezone-aware ISO timestamp")
+            result.append({"from": origin, "to": target, "rate": rate, "as_of": timestamp.isoformat(),
+                           "source": _text(entry["source"], f"{key}.source")})
+        # A directed cycle can make indirect interpretations ambiguous; only direct rates are used.
+        graph: dict[str, set[str]] = {}
+        for origin, target in pairs:
+            graph.setdefault(origin, set()).add(target)
+        def visit(node: str, active: set[str], done: set[str]) -> None:
+            if node in active:
+                raise ValueError(f"{key} must not contain cyclic rates")
+            if node in done:
+                return
+            active.add(node)
+            for target in graph.get(node, ()):
+                visit(target, active, done)
+            active.remove(node)
+            done.add(node)
+        done: set[str] = set()
+        for node in graph:
+            visit(node, set(), done)
+        return tuple(result)
+
+    def site_packages(value: object) -> tuple[str, ...]:
+        key = "source.hook_allowed_site_packages"
+        if not isinstance(value, list) or len(value) > 128:
+            raise ValueError(f"{key} must be an array of at most 128 import names")
+        names = tuple(_text(item, key) for item in value)
+        if any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name, re.ASCII) for name in names):
+            raise ValueError(f"{key} must contain valid import names")
+        if len(set(names)) != len(names):
+            raise ValueError(f"{key} must not contain duplicates")
+        return names
+
+    def new_optional_path(table: dict, name: str, prefix: str) -> Path | None:
+        if name not in table:
+            return None
+        return relative(table[name], f"{prefix}.{name}")
+
+    def live_evidence_level(value: object) -> str:
+        level = _text(value, "source.live_evidence_level")
+        if level not in {"synthetic_only", "authorized_capture", "live_verified"}:
+            raise ValueError("source.live_evidence_level must be synthetic_only, authorized_capture, or live_verified")
+        return level
+
     provider = _text(source.get("provider", "booking_page"), "source.provider")
     if provider not in {"booking_page", "file", "script"}:
         raise ValueError("source.provider must be booking_page, file, or script")
@@ -288,6 +378,14 @@ def load(path: str | Path, *, once: bool = False) -> Config:
     budget_strategy = _text(source.get("budget_strategy", "coverage_first"), "source.budget_strategy")
     if budget_strategy not in {"coverage_first", "balanced"}:
         raise ValueError("source.budget_strategy must be coverage_first or balanced")
+    coverage_strategy = _text(source.get("coverage_strategy", budget_strategy), "source.coverage_strategy")
+    if coverage_strategy not in {"coverage_first", "balanced", "horizon_fair"}:
+        raise ValueError("source.coverage_strategy must be coverage_first, balanced, or horizon_fair")
+    if "budget_strategy" in source and "coverage_strategy" in source and budget_strategy != coverage_strategy:
+        raise ValueError("source.budget_strategy and source.coverage_strategy must agree when both are supplied")
+    if "budget_strategy" not in source:
+        budget_strategy = coverage_strategy
+    min_training_rows = _integer(model.get("min_training_rows", 8), "model.min_training_rows")
 
     return Config(
         profile=profile, url=url, provider=provider, provider_file=provider_file, provider_script=provider_script,
@@ -313,7 +411,7 @@ def load(path: str | Path, *, once: bool = False) -> Config:
         occupied_rooms_trigger=_integer(triggers.get("occupied_rooms", 1), "triggers.occupied_rooms", 0),
         reservations_trigger=_integer(triggers.get("reservations", 1), "triggers.reservations", 0), once=once,
         l2=_number(model.get("l2", 1.0), "model.l2", 0),
-        min_training_rows=_integer(model.get("min_training_rows", 8), "model.min_training_rows"),
+        min_training_rows=min_training_rows,
         fetch_mode=fetch_mode, browser_wait_until=browser_wait_until,
         refresh_interval_seconds=refresh_interval_seconds, refresh_state_file=refresh_state_file,
         robots_cache_seconds=_bounded_integer(source.get("robots_cache_seconds", 21600),
@@ -358,4 +456,26 @@ def load(path: str | Path, *, once: bool = False) -> Config:
                                               "source.require_quote_timestamp"),
         browser_allow_scripts=optional_bool(source.get("browser_allow_scripts", False),
                                             "source.browser_allow_scripts"),
+        authorization_confirmed=optional_bool(source.get("authorization_confirmed", False),
+                                               "source.authorization_confirmed"),
+        compatibility_capture_dir=new_optional_path(source, "compatibility_capture_dir", "source"),
+        live_evidence_level=live_evidence_level(source.get("live_evidence_level", "synthetic_only")),
+        currency_conversions=currency_conversions(source.get("currency_conversions", [])),
+        convert_currencies=optional_bool(source.get("convert_currencies", False), "source.convert_currencies"),
+        occupancy_events_file=new_optional_path(paths, "occupancy_events_file", "paths"),
+        occupancy_events_cursor_file=new_optional_path(paths, "occupancy_events_cursor_file", "paths"),
+        message_journal_file=new_optional_path(paths, "message_journal_file", "paths"),
+        hook_allowed_site_packages=site_packages(source.get("hook_allowed_site_packages", [])),
+        hook_network=optional_bool(source.get("hook_network", False), "source.hook_network"),
+        hook_uid=None if source.get("hook_uid") is None else _integer(source["hook_uid"], "source.hook_uid", 0),
+        audit_backup_dir=new_optional_path(paths, "audit_backup_dir", "paths"),
+        audit_retention_days=_bounded_integer(paths.get("audit_retention_days", 0),
+                                              "paths.audit_retention_days", 0, 36500),
+        event_journal_retention_days=_bounded_integer(paths.get("event_journal_retention_days", 0),
+                                                       "paths.event_journal_retention_days", 0, 36500),
+        backtest_folds=_integer(model.get("backtest_folds", 5), "model.backtest_folds"),
+        backtest_min_training_rows=_integer(model.get("backtest_min_training_rows", min_training_rows),
+                                             "model.backtest_min_training_rows"),
+        canonical_output_db=new_optional_path(paths, "canonical_output_db", "paths"),
+        coverage_strategy=coverage_strategy,
     )

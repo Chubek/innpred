@@ -11,6 +11,15 @@ radius_km = 5.0
 currency = "USD"
 # require_quote_timestamp = true   # Reject undated quotes in a real feed.
 # hook_sandbox = false             # Only for a reviewed hook needing full access.
+# authorization_confirmed = false  # Independent permission attestation; not a robots bypass.
+# compatibility_capture_dir = "sanitized-captures"  # Operator-supplied authorized captures only.
+# live_evidence_level = "synthetic_only"  # Or authorized_capture / live_verified; declare evidence honestly.
+# convert_currencies = false  # Opt in only with explicit, provenance-bearing rates.
+# currency_conversions = [{from = "EUR", to = "USD", rate = 1.1, as_of = "2030-01-01T00:00:00Z", source = "operator-declared"}]
+# coverage_strategy = "coverage_first"  # Or balanced / horizon_fair; agree with budget_strategy if both set.
+# hook_allowed_site_packages = ["example_package"]  # Trusted imports only.
+# hook_network = false  # Network remains denied by default.
+# hook_uid = 1000  # Optional privilege drop; platform support required.
 
 [forecast]
 guests = 2
@@ -37,11 +46,20 @@ market_cache_file = "market-cache.sqlite3"
 # cycle_commit_file = "cycle-commit.json"
 # message_dedup_file = "message-dedup.sqlite3"
 # market_cache_retention_days = 90   # 0 keeps all history.
+# occupancy_events_file = "occupancy-events.jsonl"
+# occupancy_events_cursor_file = "occupancy-events-cursor.json"
+# message_journal_file = "message-journal.sqlite3"
+# canonical_output_db = "canonical-output.sqlite3"
+# audit_backup_dir = "audit-backups"
+# audit_retention_days = 0  # 0 keeps history.
+# event_journal_retention_days = 0  # 0 keeps history.
 
 [model]
 history_file = "history.json"
 l2 = 1.0
 min_training_rows = 8
+# backtest_folds = 5
+# backtest_min_training_rows = 8  # Defaults to min_training_rows.
 
 [triggers]
 reservations = 1

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from innpred.blotter import Blotter
+from innpred.messaging import MessageJournal
 from innpred.util import read_json
 from innpred.workers import WORKERS
 
@@ -33,6 +34,30 @@ def _offline_profile(tmp_path: Path) -> Path:
 def _run(args: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "innpred", *args], cwd=cwd, env=env,
                           capture_output=True, text=True, timeout=180, check=False)
+
+
+def test_offline_events_and_durable_messages_commit_after_cycle(
+    tmp_path: Path, offline_examples: dict[str, Path], cli_env: dict[str, str],
+):
+    profile = _offline_profile(tmp_path)
+    # Add keys to the existing paths section without changing the profile writer.
+    text = profile.read_text(encoding="utf-8")
+    text = text.replace("[paths]\n", '[paths]\noccupancy_events_file = "occupancy-events.jsonl"\n'
+                        'occupancy_events_cursor_file = "occupancy-cursor.json"\n'
+                        'message_journal_file = "messages.sqlite3"\n')
+    profile.write_text(text, encoding="utf-8")
+    baseline = read_json(tmp_path / "occupancy.json")
+    changed = {**baseline, "occupied_rooms": baseline["occupied_rooms"] + 1}
+    journal_file = tmp_path / "occupancy-events.jsonl"
+    journal_file.write_text(json.dumps(changed) + "\n" + json.dumps(baseline) + "\n", encoding="utf-8")
+    result = _run(["--profile", str(profile), "--once"], tmp_path, cli_env)
+    assert result.returncode == 0, result.stderr
+    assert read_json(tmp_path / "forecast.json")["occupancy"] == {**baseline, "guests": baseline.get("guests", 0)}
+    assert read_json(tmp_path / "occupancy-cursor.json")["offset"] == journal_file.stat().st_size
+    journal = MessageJournal(tmp_path / "messages.sqlite3")
+    assert not journal.pending()
+    assert journal.connection.execute("SELECT count(*) FROM messages WHERE acknowledged=1").fetchone()[0] > 0
+    journal.close()
 
 
 def test_cli_help_and_configuration_errors(tmp_path: Path, cli_env: dict[str, str]):

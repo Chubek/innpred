@@ -9,7 +9,7 @@ import pytest
 
 import innpred.browser as browser_module
 from innpred.browser import BrowserFetch
-from innpred.http import (BudgetExhaustedError, ChallengeError, FetchError,
+from innpred.http import (AuthorizationError, BudgetExhaustedError, ChallengeError, FetchError,
                           PolicyError, PublicHTTP, TransientTransportError)
 
 
@@ -21,7 +21,8 @@ def config(**values):
     defaults = dict(user_agent="InnPRED-test/1.0", timeout_seconds=2.0,
                     browser_timeout_seconds=1.0, browser_max_requests=30,
                     browser_wait_until="domcontentloaded", respect_robots=False,
-                    request_delay_seconds=0.0, retry_attempts=0, max_requests=10)
+                    request_delay_seconds=0.0, retry_attempts=0, max_requests=10,
+                    authorization_confirmed=True, live_evidence_level="synthetic_only")
     defaults.update(values)
     return SimpleNamespace(**defaults)
 
@@ -156,6 +157,22 @@ def fixture(**options):
     browser = FakeBrowser(context)
     playwright = FakePlaywright(browser)
     return page, context, browser, playwright, lambda: FakeManager(playwright)
+
+
+def test_browser_requires_attestation_before_navigation():
+    page, _, _, _, factory = fixture()
+    with BrowserFetch(config(authorization_confirmed=False), factory) as fetch:
+        with pytest.raises(AuthorizationError, match="source.authorization_confirmed") as caught:
+            fetch(URL)
+        assert caught.value.code == "authorization_required"
+        assert fetch.network_attempts == 0 and page.routes == []
+
+
+@pytest.mark.parametrize("level", ["synthetic_only", "authorized_capture", "live_verified"])
+def test_browser_evidence_declaration(level):
+    _, _, _, _, factory = fixture()
+    with BrowserFetch(config(live_evidence_level=level), factory) as fetch:
+        assert fetch(URL).live_evidence_level == level
 
 
 def test_rendered_result_metadata_readiness_and_cleanup():

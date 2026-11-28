@@ -84,3 +84,21 @@ The intended criteria are no invented offers, currency mixing, unlabeled stale p
 ## Addendum: later limitations remediation (not part of the measured run)
 
 The counts above describe the assembled tree at the time of that swarm run and are deliberately left unchanged. A later pass addressed the engineering gaps recorded in [limitations](limitations.md): a durable rotating event journal mirrors the mmap ring; broker duplicate IDs and supervisor cycle state are persisted, with an exclusive supervisor lock; the refresh reservation is mirrored in the lock marker and recoverable from the SQLite archive; feed quotes can declare `observed_at` and be required to carry timestamps; hook scripts run in a contained interpreter by default; the browser can opt in to bounded first-party rendering resources; archived cycles can be pruned; and a recoverable cycle commit record with `--verify` / `--repair` detects and repairs torn cross-file outputs. The in-model holdout is supplemented by an expanding-window `--backtest`. None of these changes supplies authorized live captures, legal permission, currency conversion, or exactly-once message delivery. See [architecture](architecture.md), [operations](operations.md) and [limitations](limitations.md) for the current contracts.
+
+## Addendum: twelve-workstream remediation, W11 isolated measurements
+
+These are measurements from the W11 worker's isolated tree, not results for the
+assembled twelve-workstream tree. `python3 -m pytest -q tests/test_refresh.py`
+reported **10 passed**. `python3 -m pytest -q` reported **267 passed, 1 skipped,
+8 failed**: the failing synthetic provider and metrics fixtures did not declare
+the newly required operator authorization attestation. `make -B c-api` built
+successfully. An offline `--once` run using a temporary copy of `examples/`
+exited successfully. No live network, real browser or authorized captures were
+used; no live compatibility or production performance was measured.
+
+Refresh decisions can carry the operator's attestation and identify whether the
+reservation evidence came from the primary state, lock marker or archive.
+Robots decisions expose the matching rule and selected agent, crawl-delay, and
+caller-supplied Retry-After evidence. A robots allowance is not authorization;
+these evidence interfaces do not themselves establish permission. Transport and
+supervisor callers must supply their own evidence to these interfaces.

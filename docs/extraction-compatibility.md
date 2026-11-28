@@ -16,3 +16,22 @@ This matrix describes parser behavior established by source inspection and deter
 | JavaScript-rendered page | Optional browser returns bounded rendered document for parser interpretation | Subordinate requests are blocked by default; `source.browser_allow_scripts = true` permits bounded first-party scripts, styles, fonts and same-host data requests. Third-party, media, extra document and challenge requests remain blocked. Readiness is not extraction success. | Mocked browser tests; optional authorized integration is separately gated and was not run live. |
 
 `records(..., diagnostics=[])` and `offers(..., diagnostics=[])` can report parser identification, direct/inferred fields, missing fields and rejection reasons. These diagnostics document parser findings, not legal authorization. Network failure, policy denial, unsupported or malformed structure, unavailable information and an explicitly unavailable offer must not be represented as the same event. The adapter's bounded discovery cannot assert an exhaustive market.
+
+## Offline capture verification
+
+Operators who already have independently authorized, sanitized captures can set `source.compatibility_capture_dir` in their profile and run `python3 -m innpred --profile PROFILE --verify-captures`. The command reads only the directory's `.json` files, never fetches a page, and reports accepted and rejected files and the parser representations recognized in accepted bodies. It does not inspect the synthetic fixtures as part of this command: their evidence is separately labelled `inspected: false`. An empty or unconfigured directory returns status `missing`; a rejected capture returns `invalid`. Both exit nonzero. Success means the supplied envelopes passed the checks, not that a website is currently compatible, an offer is valid, or permission has been independently established.
+
+Each file is one JSON object with exactly these fields:
+
+```json
+{
+  "origin": "https://example.test",
+  "authorization_tag": "operator-reference",
+  "capture_time": "2025-01-01T12:00:00Z",
+  "sanitized": true,
+  "page_kind": "property",
+  "body": "<html>Operator-supplied sanitized markup</html>"
+}
+```
+
+This illustrates the envelope only and is not a capture or evidence of any site's behavior. `origin` must be a bare HTTP(S) origin without credentials, path, query or fragment; `capture_time` must include a timezone; `page_kind` is `property` or `search`. The authorization tag is an operator reference, not a credential or proof of permission. Do not include headers, cookies, tokens, customer information, or confidential session content. A conservative pattern screen rejects common private, credential and session indicators, but cannot detect all sensitive data or prove sanitization. The operator must review and sanitize the entire body independently before supplying it. Bodies and authorization tags are not echoed in reports. Captures are bounded to 2 MiB each and 256 files; symlinks and extra envelope fields are rejected. Parser representations are observations of recognized code paths in those supplied bodies only; rejection or absence is not proof that a representation is absent from any website.

@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 import pytest
 
 from innpred.http import (
-    BudgetExhaustedError, ChallengeError, FetchResult, InvalidResponseError,
+    AuthorizationError, BudgetExhaustedError, ChallengeError, FetchResult, InvalidResponseError,
     PermanentHTTPError, PolicyError, PublicHTTP, RateLimitError,
     TransientTransportError, booking_url,
 )
@@ -19,9 +19,29 @@ URL = "https://www.booking.com/hotel/us/example.html"
 
 def config(**kwargs):
     values = dict(user_agent="innpred-test/1", timeout_seconds=1, respect_robots=False,
-                  request_delay_seconds=0, retry_attempts=0, max_requests=10)
+                  request_delay_seconds=0, retry_attempts=0, max_requests=10,
+                  authorization_confirmed=True, live_evidence_level="synthetic_only")
     values.update(kwargs)
     return SimpleNamespace(**values)
+
+
+def test_attestation_is_required_before_any_request():
+    calls = []
+    client = PublicHTTP(config(authorization_confirmed=False, respect_robots=True),
+                        lambda url: calls.append(url) or "ok")
+    with pytest.raises(AuthorizationError, match="source.authorization_confirmed") as caught:
+        client.get(URL)
+    assert caught.value.code == "authorization_required"
+    assert calls == [] and client.request_count == 0 and client.last_result is None
+
+
+@pytest.mark.parametrize("level", ["synthetic_only", "authorized_capture", "live_verified"])
+def test_evidence_is_the_configured_declaration_not_the_transport_claim(level):
+    client = PublicHTTP(config(live_evidence_level=level),
+                        lambda url: FetchResult("ok", live_evidence_level="live_verified"))
+    assert client.get(URL) == ("ok", URL)
+    assert client.last_result.live_evidence_level == level
+    assert client.live_evidence_level == level and client.authorization_confirmed
 
 
 def test_success_metadata_and_legacy_fetch():

@@ -27,12 +27,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--once", action="store_true", help="run one audited cycle and exit")
     mode.add_argument("--verify", action="store_true", help="check committed cycle outputs and print JSON")
     mode.add_argument("--repair", action="store_true", help="restore committed cycle outputs and print JSON")
+    mode.add_argument("--verify-captures", action="store_true", help="inspect supplied sanitized captures offline and print JSON")
     args = parser.parse_args(argv)
     if not args.profile:
         parser.error("--profile is required when INNPRED_PROFILE is not set")
     try:
         config = load(args.profile, once=args.once)
-        if args.backtest:
+        if args.verify_captures:
+            from .captures import verify_captures
+
+            report = verify_captures(config.compatibility_capture_dir)
+        elif args.backtest:
             from .forecast import backtest
 
             report = backtest(config)

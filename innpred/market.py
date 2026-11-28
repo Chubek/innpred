@@ -40,9 +40,48 @@ def _night(day: str, currency: str | None, quotes: list[dict], properties: dict[
             "property_ids": sorted(priced), "quality": min(1.0, len(values) / 5)}
 
 
+def _conversion_rates(config: Config) -> dict[tuple[str, str], dict]:
+    """Defensively validate the declared direct-rate graph; never infer a path."""
+    rates: dict[tuple[str, str], dict] = {}
+    graph: dict[str, set[str]] = defaultdict(set)
+    for entry in config.currency_conversions:
+        if not isinstance(entry, dict) or set(entry) != {"from", "to", "rate", "as_of", "source"}:
+            raise ValueError("invalid currency conversion declaration")
+        origin, target = entry["from"], entry["to"]
+        if (not currency_code(origin) or currency_code(origin) != origin
+                or not currency_code(target) or currency_code(target) != target or origin == target
+                or type(entry["rate"]) not in (int, float) or not math.isfinite(entry["rate"])
+                or entry["rate"] <= 0 or not isinstance(entry["source"], str) or not entry["source"].strip()):
+            raise ValueError("invalid currency conversion declaration")
+        try:
+            parse_timestamp(entry["as_of"])
+        except (ValueError, TypeError) as exc:
+            raise ValueError("invalid currency conversion timestamp") from exc
+        pair = origin, target
+        if pair in rates:
+            raise ValueError("duplicate or ambiguous currency conversion")
+        rates[pair] = entry
+        graph[origin].add(target)
+    active: set[str] = set()
+    done: set[str] = set()
+    def visit(node: str) -> None:
+        if node in active:
+            raise ValueError("cyclic currency conversions")
+        if node in done:
+            return
+        active.add(node)
+        for target in graph.get(node, ()):
+            visit(target)
+        active.remove(node)
+        done.add(node)
+    for node in list(graph):
+        visit(node)
+    return rates
+
+
 def normalize_market(discovery: dict, quote_result: dict, config: Config, horizon: list[str],
                      guest_counts: list[int], occupancy: dict) -> dict:
-    """Summarize one currency without conversion, imputation or invented prices."""
+    """Summarize one currency, optionally using declared fresh direct rates."""
     stays = requested_stays(horizon, guest_counts, config.max_guests)
     source = discovery["source"]
     kind = type_key(config.property_type or source.get("property_type"))
@@ -59,6 +98,8 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
         properties.setdefault(ident, candidate)
 
     currency = currency_code(config.currency)
+    convert = getattr(config, "convert_currencies", False)
+    rates = _conversion_rates(config) if convert else {}
     unique: dict[tuple, dict] = {}
     per_day: dict[str, dict[str, object]] = {
         day: {"observed": set(), "rejected": 0, "stale": set(), "unknown": set()}
@@ -67,6 +108,7 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
     now = datetime.now(timezone.utc)
     max_age = getattr(config, "observation_max_age_seconds", 86400)
     stale_ages: list[float] = []
+    seen_currencies: set[str] = set()
     for raw in quote_result["quotes"]:
         if not isinstance(raw, dict):
             rejected["invalid_quote"] += 1
@@ -82,7 +124,7 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
             continue
         if stats is not None:
             stats["observed"].add(ident)
-        quote, reason = comparable_quote(raw, candidate, stays, currency, validated=True)
+        quote, reason = comparable_quote(raw, candidate, stays, None if convert else currency, validated=True)
         if quote is None:
             rejected[reason] += 1
             if stats is not None:
@@ -108,21 +150,45 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
             stale_ages.append(age)
             per_day[quote["date"]]["stale"].add(ident)
             continue
+        original_currency = quote["currency"]
+        if convert and currency and original_currency != currency:
+            rate = rates.get((quote["currency"], currency))
+            if rate is None:
+                rejected["missing_conversion_rate"] += 1
+                per_day[quote["date"]]["rejected"] += 1
+                continue
+            rate_age = (now - parse_timestamp(rate["as_of"])).total_seconds()
+            if rate_age < 0 or rate_age > max_age:
+                rejected["future_conversion_rate" if rate_age < 0 else "stale_conversion_rate"] += 1
+                per_day[quote["date"]]["rejected"] += 1
+                continue
+            original_amount = quote["price"]
+            converted_price = original_amount * rate["rate"] if original_amount is not None else None
+            if converted_price is not None and (not math.isfinite(converted_price) or converted_price <= 0):
+                rejected["invalid_converted_price"] += 1
+                per_day[quote["date"]]["rejected"] += 1
+                continue
+            quote.update(converted=True, original_amount=original_amount, original_currency=quote["currency"],
+                         conversion_rate=rate["rate"], conversion_as_of=rate["as_of"],
+                         conversion_source=rate["source"], currency=currency, price=converted_price)
         # Preserve only source-declared rate characteristics; never infer them.
-        for field in ("rate_plan", "refundable", "breakfast_included", "tax_included",
-                      "mandatory_fees", "price_semantics", "provenance", "parser_version",
+        for field in ("room_category", "rate_plan", "refundable", "breakfast_included", "tax_included",
+                      "fees_included", "mandatory_fees", "price_semantics", "provenance", "parser_version",
                       "timestamp_source", "retrieved_at_source", "observed_at", "ingested_at",
                       "timestamp_is_observation"):
             if field in raw:
                 quote[field] = raw[field]
+        # Diagnostics describe the currencies actually seen, before conversion.
+        seen_currencies.add(original_currency)
         quote["observation_version"] = OBSERVATION_VERSION
         quote["age_seconds"] = max(0.0, age)
         quote.setdefault("timestamp_source", "provider_unspecified")
         # Same room/rate terms may have multiple prices; don't collapse different plans.
         key = tuple(str(quote.get(field, "")) for field in (
             "property_id", "checkin", "checkout", "guests", "currency", "available", "price",
-            "max_guests", "room_type", "rate_plan", "refundable", "breakfast_included",
-            "tax_included", "mandatory_fees", "retrieved_at"))
+            "max_guests", "room_type", "room_category", "rate_plan", "refundable", "breakfast_included",
+            "tax_included", "fees_included", "mandatory_fees", "retrieved_at", "converted", "original_amount",
+            "original_currency", "conversion_rate", "conversion_as_of", "conversion_source"))
         unique.setdefault(key, quote)
 
     priced_pairs: dict[str, set[tuple[str, str]]] = defaultdict(set)
@@ -152,8 +218,8 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
             if quote["available"] and quote["price"] is not None:
                 by_property[quote["property_id"]].append(quote)
         for ident, variants in by_property.items():
-            terms = {tuple(str(q.get(k, "")) for k in ("room_type", "rate_plan", "refundable",
-                     "breakfast_included", "tax_included", "mandatory_fees")) for q in variants}
+            terms = {tuple(str(q.get(k, "")) for k in ("room_type", "room_category", "rate_plan", "refundable",
+                     "breakfast_included", "tax_included", "fees_included", "mandatory_fees")) for q in variants}
             if len(terms) > 1:
                 for quote in variants:
                     day_quotes.remove(quote)
@@ -198,7 +264,7 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
                 "discovery": public_coverage(discovery_coverage), "quotes": public_coverage(quote_coverage),
                 "fetched_urls": list(dict.fromkeys([*discovery["fetched_urls"], *quote_result["fetched_urls"]])),
                 "candidate_count": len(properties), "quote_count": len(quotes), "nights_requested": len(stays),
-                "nights_priced": priced_nights, "currencies_seen": sorted(currencies), "rejected": dict(rejected),
+                "nights_priced": priced_nights, "currencies_seen": sorted(seen_currencies), "rejected": dict(rejected),
                 "per_night": night_coverage, "observation_version": OBSERVATION_VERSION,
                 "staleness": {"max_age_seconds": max_age, "stale_observations": len(stale_ages),
                               "oldest_stale_age_seconds": max(stale_ages) if stale_ages else None}}

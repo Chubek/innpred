@@ -26,9 +26,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SETTINGS = {
     "forecast": "guests guest_counts nights start_date",
     "schedule": "interval_seconds poll_seconds forecast_interval_seconds refresh_interval_seconds",
-    "model": "l2 min_training_rows",
+    "model": "l2 min_training_rows backtest_folds backtest_min_training_rows",
     "triggers": "occupied_rooms empty_rooms reservations",
-    "source": "url search_url_template property_type latitude longitude radius_km currency max_guests search_pages max_pages max_requests request_delay_seconds timeout_seconds retry_attempts user_agent respect_robots fetch_mode browser_timeout_seconds browser_max_requests browser_wait_until robots_cache_seconds robots_timeout_seconds robots_max_bytes robots_max_redirects discovery_date_offsets budget_strategy registry_freshness_seconds observation_max_age_seconds require_quote_timestamp hook_sandbox browser_allow_scripts",
+    "source": "url search_url_template property_type latitude longitude radius_km currency max_guests search_pages max_pages max_requests request_delay_seconds timeout_seconds retry_attempts user_agent respect_robots fetch_mode browser_timeout_seconds browser_max_requests browser_wait_until robots_cache_seconds robots_timeout_seconds robots_max_bytes robots_max_redirects discovery_date_offsets budget_strategy registry_freshness_seconds observation_max_age_seconds require_quote_timestamp hook_sandbox browser_allow_scripts authorization_confirmed live_evidence_level convert_currencies currency_conversions coverage_strategy hook_allowed_site_packages hook_network hook_uid",
 }
 TYPES = {str: "string", int: "integer", dict: "object", list: "array"}
 
@@ -38,8 +38,10 @@ def literal(value):
         return value.isoformat()
     if isinstance(value, list):
         return "[" + ", ".join(map(literal, value)) + "]"
-    if isinstance(value, dict) or value is None:
-        raise ValueError("expected a TOML scalar or array")
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{json.dumps(k)} = {literal(v)}" for k, v in value.items()) + " }"
+    if value is None:
+        raise ValueError("expected a TOML scalar, array or inline table")
     return json.dumps(value, allow_nan=False, ensure_ascii=False)
 
 

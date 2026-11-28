@@ -17,9 +17,14 @@ from innpred.forecast import (
 from conftest import write_json, write_profile
 
 
-def _profile(tmp_path: Path, *, history: Path | None = None, min_rows: int = 8, l2: float = 1.0) -> Path:
+def _profile(tmp_path: Path, *, history: Path | None = None, min_rows: int = 8, l2: float = 1.0,
+             backtest_folds: int | None = None, backtest_min_rows: int | None = None) -> Path:
     write_json(tmp_path / "feed.json", {})
     model: dict = {"l2": l2, "min_training_rows": min_rows}
+    if backtest_folds is not None:
+        model["backtest_folds"] = backtest_folds
+    if backtest_min_rows is not None:
+        model["backtest_min_training_rows"] = backtest_min_rows
     if history is not None:
         model["history_file"] = str(history)
     return write_profile(
@@ -345,3 +350,74 @@ def test_backtest_waits_for_completed_stays(tmp_path: Path):
     assert report["evaluated_rows"] == 3
     assert report["folds"][0]["first_decision"] == "2025-06-10"
     assert [fold["training_rows"] for fold in report["folds"]] == [8, 9, 10]
+
+
+def test_backtest_configured_folds_ordering_and_diagnostics(tmp_path: Path):
+    features = [1.0] + [0.0] * (len(FEATURE_NAMES) - 1)
+    start = date(2025, 1, 1)
+    records = [{"date": (start + timedelta(days=i)).isoformat(),
+                "decision_date": (start + timedelta(days=i)).isoformat(),
+                "currency": "USD", "market_median": 100.0,
+                "actual_price": 100.0 * math.exp(1.0), "features": features}
+               for i in range(12)]
+    # This earlier decision is not a completed training outcome in either fold.
+    records[0]["date"] = "2025-12-31"
+    # Shared decision dates must not be split across folds.
+    records[9]["decision_date"] = records[8]["decision_date"]
+    history = write_json(tmp_path / "history.json", {"rows": records})
+    config = load(_profile(tmp_path, history=history, min_rows=8, l2=0.1,
+                           backtest_folds=2, backtest_min_rows=3))
+    report = backtest(config)
+    assert report["status"] == "ok"
+    assert report["configured_folds"] == 2
+    assert report["minimum_training_rows"] == 3
+    assert len(report["folds"]) == 2
+    assert report["evaluated_rows"] + report["unevaluated_dated_rows"] == 12
+    assert report["clamped_rows"] == report["evaluated_rows"]
+    assert report["ridge_mae_log_ratio"] == pytest.approx(1 - math.log(MAX_MULTIPLIER))
+    assert report["median_mae_log_ratio"] == pytest.approx(1.0)
+    assert report["ridge_rmse_log_ratio"] == pytest.approx(report["ridge_mae_log_ratio"])
+    assert report["residual_band"]["lower"] == pytest.approx(1 - math.log(MAX_MULTIPLIER))
+    assert report["residual_band"]["calibrated"] is False
+    for fold in report["folds"]:
+        assert fold["training_rows"] >= 3
+        assert fold["training_decision_date_max"] < fold["first_decision"]
+        assert fold["training_stay_date_max"] < fold["first_decision"]
+        assert fold["excluded_unfinished_training_stays"] >= 1
+        assert fold["clamp_rate"] == 1.0
+        assert fold["ridge_rmse_log_ratio"] == pytest.approx(fold["ridge_mae_log_ratio"])
+        assert fold["median_rmse_log_ratio"] == pytest.approx(1.0)
+        assert fold["residual_band"]["rows"] == fold["held_rows"]
+    assert report["folds"][0]["last_decision"] < report["folds"][1]["first_decision"]
+
+
+def test_backtest_exclusions_and_unavailability(tmp_path: Path):
+    features = [1.0] + [0.0] * (len(FEATURE_NAMES) - 1)
+    valid = {"date": "2025-01-01", "decision_date": "2025-01-01", "currency": "USD",
+             "market_median": 100.0, "actual_price": 100.0, "features": features}
+    rows = [valid, {**valid, "decision_date": None}, {**valid, "decision_date": "invalid"},
+            {**valid, "decision_date": "2025-01-02"}, {**valid, "actual_price": None},
+            {**valid, "imputed": True, "decision_date": None}]
+    history = write_json(tmp_path / "history.json", {"rows": rows})
+    config = load(_profile(tmp_path, history=history, backtest_min_rows=2))
+    report = backtest(config)
+    assert report["status"] == "unavailable"
+    assert report["reason"] == "insufficient_dated_history"
+    assert report["valid_rows"] == 4 and report["dated_rows"] == 1
+    assert report["exclusions"] == {"missing_actual_price": 1, "imputed_observation": 1}
+    assert report["provenance_exclusions"] == {"no_decision_date": 1,
+                                                "invalid_decision_date": 1,
+                                                "decision_after_stay": 1}
+    assert report["unevaluated_dated_rows"] == 1
+
+    config = load(_profile(tmp_path, history=history, backtest_min_rows=1))
+    assert backtest(config)["reason"] == "no_decisions_after_training_stays"
+
+
+def test_backtest_singular_fit_is_reported(tmp_path: Path):
+    history = _history(tmp_path)
+    config = load(_profile(tmp_path, history=history, l2=0.0, backtest_min_rows=2))
+    report = backtest(config)
+    assert report["status"] == "unavailable"
+    assert report["reason"] == "backtest_fit_or_scoring_failed"
+    assert report["folds"] == [] and report["evaluated_rows"] == 0

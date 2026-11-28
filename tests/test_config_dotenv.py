@@ -135,6 +135,102 @@ def test_invalid_profiles(tmp_path: Path, source: dict, forecast: dict | None, m
         load(profile)
 
 
+def _new_settings_profile(tmp_path: Path, extra: str = "") -> Path:
+    _feed(tmp_path)
+    profile = tmp_path / "new-settings.toml"
+    profile.write_text('[source]\nprovider = "file"\nprovider_file = "feed.json"\n' + extra,
+                       encoding="utf-8")
+    return profile
+
+
+def test_new_settings_defaults_and_explicit_values(tmp_path: Path):
+    config = load(_new_settings_profile(tmp_path, '\n[model]\nmin_training_rows = 13\n'))
+    assert config.authorization_confirmed is False and config.live_evidence_level == "synthetic_only"
+    assert config.compatibility_capture_dir is None
+    assert config.convert_currencies is False and config.currency_conversions == ()
+    assert config.occupancy_events_file is None and config.occupancy_events_cursor_file is None
+    assert config.message_journal_file is None and config.canonical_output_db is None
+    assert config.hook_allowed_site_packages == () and config.hook_network is False and config.hook_uid is None
+    assert config.audit_backup_dir is None and config.audit_retention_days == 0
+    assert config.event_journal_retention_days == 0
+    assert config.backtest_folds == 5 and config.backtest_min_training_rows == 13
+    assert config.coverage_strategy == config.budget_strategy == "coverage_first"
+
+    config = load(_new_settings_profile(tmp_path, '''
+authorization_confirmed = true
+compatibility_capture_dir = "captures"
+live_evidence_level = "authorized_capture"
+convert_currencies = true
+currency_conversions = [{from = "eur", to = "usd", rate = 1.1, as_of = 2030-01-01T00:00:00Z, source = "operator"}]
+coverage_strategy = "horizon_fair"
+hook_allowed_site_packages = ["example", "other.submodule"]
+hook_network = true
+hook_uid = 1000
+[paths]
+occupancy_events_file = "events.jsonl"
+occupancy_events_cursor_file = "cursor.json"
+message_journal_file = "messages.sqlite3"
+audit_backup_dir = "backups"
+audit_retention_days = 3
+event_journal_retention_days = 4
+canonical_output_db = "canonical.sqlite3"
+[model]
+backtest_folds = 3
+backtest_min_training_rows = 10
+'''))
+    assert config.authorization_confirmed and config.live_evidence_level == "authorized_capture"
+    assert config.compatibility_capture_dir == (tmp_path / "captures").resolve()
+    assert config.convert_currencies and config.currency_conversions == ({
+        "from": "EUR", "to": "USD", "rate": 1.1, "as_of": "2030-01-01T00:00:00+00:00", "source": "operator"},)
+    assert config.coverage_strategy == config.budget_strategy == "horizon_fair"
+    assert config.hook_allowed_site_packages == ("example", "other.submodule")
+    assert config.hook_network and config.hook_uid == 1000
+    for attr, filename in (("occupancy_events_file", "events.jsonl"),
+                           ("occupancy_events_cursor_file", "cursor.json"),
+                           ("message_journal_file", "messages.sqlite3"),
+                           ("audit_backup_dir", "backups"), ("canonical_output_db", "canonical.sqlite3")):
+        assert getattr(config, attr) == (tmp_path / filename).resolve()
+    assert (config.audit_retention_days, config.event_journal_retention_days) == (3, 4)
+    assert (config.backtest_folds, config.backtest_min_training_rows) == (3, 10)
+
+
+@pytest.mark.parametrize("extra, message", [
+    ('authorization_confirmed = "true"', "authorization_confirmed"),
+    ('compatibility_capture_dir = 12', "compatibility_capture_dir"),
+    ('compatibility_capture_dir = ""', "compatibility_capture_dir"),
+    ('live_evidence_level = "verified"', "live_evidence_level"),
+    ('convert_currencies = 1', "convert_currencies"),
+    ('currency_conversions = "bad"', "currency_conversions"),
+    ('currency_conversions = [{from="USD", to="EUR", rate=0, as_of="2030-01-01T00:00:00Z", source="x"}]', "rate"),
+    ('currency_conversions = [{from="USD", to="USD", rate=1, as_of="2030-01-01T00:00:00Z", source="x"}]', "currencies"),
+    ('currency_conversions = [{from="USD", to="EUR", rate=1, as_of="2030-01-01", source="x"}]', "as_of"),
+    ('currency_conversions = [{from="USD", to="EUR", rate=1, as_of="2030-01-01T00:00:00Z", source=""}]', "source"),
+    ('currency_conversions = [{from="USD", to="EUR", rate=1, as_of="2030-01-01T00:00:00Z", source="x", extra=1}]', "exactly"),
+    ('currency_conversions = [{from="USD", to="EUR", rate=1, as_of="2030-01-01T00:00:00Z", source="x"}, {from="usd", to="eur", rate=2, as_of="2030-01-01T00:00:00Z", source="x"}]', "duplicate"),
+    ('currency_conversions = [{from="USD", to="EUR", rate=1, as_of="2030-01-01T00:00:00Z", source="x"}, {from="EUR", to="USD", rate=2, as_of="2030-01-01T00:00:00Z", source="x"}]', "cyclic"),
+    ('coverage_strategy = "unknown"', "coverage_strategy"),
+    ('coverage_strategy = "balanced"\nbudget_strategy = "coverage_first"', "must agree"),
+    ('hook_allowed_site_packages = ["bad-name"]', "hook_allowed_site_packages"),
+    ('hook_allowed_site_packages = ["foo", "foo"]', "duplicates"),
+    ('hook_network = "yes"', "hook_network"),
+    ('hook_uid = -1', "hook_uid"),
+    ('hook_uid = true', "hook_uid"),
+    ('[paths]\noccupancy_events_file = 2', "occupancy_events_file"),
+    ('[paths]\noccupancy_events_cursor_file = false', "occupancy_events_cursor_file"),
+    ('[paths]\noccupancy_events_cursor_file = ""', "occupancy_events_cursor_file"),
+    ('[paths]\nmessage_journal_file = 3', "message_journal_file"),
+    ('[paths]\ncanonical_output_db = []', "canonical_output_db"),
+    ('[paths]\naudit_backup_dir = 3', "audit_backup_dir"),
+    ('[paths]\naudit_retention_days = -1', "audit_retention_days"),
+    ('[paths]\nevent_journal_retention_days = -1', "event_journal_retention_days"),
+    ('[model]\nbacktest_folds = 0', "backtest_folds"),
+    ('[model]\nbacktest_min_training_rows = -1', "backtest_min_training_rows"),
+])
+def test_new_settings_reject_invalid_values(tmp_path: Path, extra: str, message: str):
+    with pytest.raises(ValueError, match=message):
+        load(_new_settings_profile(tmp_path, extra + "\n"))
+
+
 def test_dotenv_literal_values_and_no_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     env_file = tmp_path / ".env"
     env_file.write_text(

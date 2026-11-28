@@ -79,6 +79,77 @@ def test_invalid_future_currency_and_rate_plan(setup_market):
     assert rejected["incomparable_rate_plans"] == 2
 
 
+def conversion(origin="EUR", target="USD", **extra):
+    return {"from": origin, "to": target, "rate": 1.25,
+            "as_of": datetime.now(timezone.utc).isoformat(), "source": "operator feed", **extra}
+
+
+def test_explicit_conversion_provenance_and_archive_key(tmp_path, setup_market):
+    config, discovery, result = setup_market
+    result["quotes"] = [quote(currency="EUR", price=80)]
+    config = replace(config, convert_currencies=True, currency_conversions=(conversion(),))
+    market = normalize(config, discovery, result)
+    converted = market["quotes"][0]
+    assert (converted["currency"], converted["price"], converted["converted"]) == ("USD", 100, True)
+    assert market["coverage"]["currencies_seen"] == ["EUR"]
+    assert (converted["original_amount"], converted["original_currency"], converted["conversion_rate"],
+            converted["conversion_as_of"], converted["conversion_source"]) == (
+                80, "EUR", 1.25, config.currency_conversions[0]["as_of"], "operator feed")
+    with MarketCache(tmp_path / "conversion.db") as cache:
+        cache.write_cycle("first", market)
+        changed = {**market, "quotes": [{**converted, "conversion_source": "other declaration"}]}
+        cache.write_cycle("second", changed)
+        assert cache.connection.execute("SELECT count(*) FROM observations").fetchone()[0] == 2
+        assert cache.read_cycle("first")["quotes"][0] == converted
+
+
+def test_conversion_is_opt_in_and_never_indirect(setup_market):
+    config, discovery, result = setup_market
+    result["quotes"] = [quote(currency="EUR")]
+    rates = (conversion(),)
+    isolated = normalize(replace(config, currency_conversions=rates), discovery, result)
+    assert isolated["coverage"]["rejected"] == {"wrong_currency": 1}
+    indirect = (conversion(target="GBP"), conversion(origin="GBP"))
+    market = normalize(replace(config, convert_currencies=True, currency_conversions=indirect), discovery, result)
+    assert market["coverage"]["rejected"] == {"missing_conversion_rate": 1}
+    assert not market["quotes"]
+
+
+@pytest.mark.parametrize("offset, reason", [(-61, "stale_conversion_rate"), (60, "future_conversion_rate")])
+def test_conversion_rate_freshness(setup_market, offset, reason):
+    config, discovery, result = setup_market
+    result["quotes"] = [quote(currency="EUR")]
+    stamp = (datetime.now(timezone.utc) + timedelta(seconds=offset)).isoformat()
+    config = replace(config, convert_currencies=True, observation_max_age_seconds=60,
+                     currency_conversions=(conversion(as_of=stamp),))
+    market = normalize(config, discovery, result)
+    assert market["coverage"]["rejected"] == {reason: 1}
+    assert market["status"] == "insufficient_data"
+
+
+@pytest.mark.parametrize("rates", [
+    (conversion(), conversion(rate=2)),
+    (conversion(), conversion(origin="USD", target="EUR")),
+    (conversion(source=" "),),
+    (conversion(as_of="2020-01-01"),),
+    (conversion(rate=float("inf")),),
+])
+def test_invalid_duplicate_or_cyclic_conversion_tables_fail_closed(setup_market, rates):
+    config, discovery, result = setup_market
+    with pytest.raises(ValueError, match="currency conversion"):
+        normalize(replace(config, convert_currencies=True, currency_conversions=rates), discovery, result)
+
+
+def test_conversion_requires_declared_target(setup_market):
+    config, discovery, result = setup_market
+    result["quotes"] = [quote(currency="EUR"), quote("b", currency="GBP")]
+    market = normalize(replace(config, currency=None, convert_currencies=True,
+                               currency_conversions=(conversion(),)), discovery, result)
+    assert len(market["quotes"]) == 1
+    assert market["coverage"]["rejected"] == {"mixed_currency": 1}
+    assert not market["quotes"][0].get("converted", False)
+
+
 def test_provider_contract():
     provider = get_provider("file")
     assert isinstance(provider, MarketProvider)

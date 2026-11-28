@@ -17,7 +17,7 @@ from typing import Any
 
 from .provider import OBSERVATION_VERSION, parse_timestamp
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _json(value: Any) -> str:
@@ -82,6 +82,10 @@ class MarketCache:
                     con.execute(sql)
                 con.execute("PRAGMA user_version=1")
                 version = 1
+            if version == 1:
+                con.execute("CREATE TABLE canonical_outputs (cycle_id TEXT PRIMARY KEY REFERENCES cycles(cycle_id), record_json TEXT NOT NULL)")
+                con.execute("PRAGMA user_version=2")
+                version = 2
             if version != SCHEMA_VERSION:
                 raise ValueError(f"no migration for cache schema version {version}")
             con.commit()
@@ -95,27 +99,87 @@ class MarketCache:
             raise ValueError("cycle_id must be a nonempty string")
         if not isinstance(snapshot, dict):
             raise ValueError("snapshot must be an object")
-        document = _json(snapshot)
-        digest = hashlib.sha256(document.encode("utf-8")).hexdigest()
         con = self.connection
         con.execute("BEGIN IMMEDIATE")
         try:
-            previous = con.execute("SELECT snapshot_hash FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
+            inserted = self._write_cycle(cycle_id, snapshot)
+            con.commit()
+            return inserted
+        except BaseException:
+            con.rollback()
+            raise
+
+    def _write_cycle(self, cycle_id: str, snapshot: dict) -> bool:
+        document = _json(snapshot)
+        digest = hashlib.sha256(document.encode("utf-8")).hexdigest()
+        con = self.connection
+        previous = con.execute("SELECT snapshot_hash FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
+        if previous:
+            if previous[0] != digest:
+                raise ValueError("conflicting replay for existing cycle")
+            return False
+        con.execute("INSERT INTO cycles VALUES (?,?,?,?,?)", (cycle_id, _now(), digest, document, OBSERVATION_VERSION))
+        for quote in snapshot.get("quotes", []):
+            self._insert_observation(cycle_id, quote)
+        for day, coverage in snapshot.get("coverage", {}).get("per_night", {}).items():
+            con.execute("INSERT INTO coverage VALUES (?,?,?)", (cycle_id, day, _json(coverage)))
+        return True
+
+    def write_canonical(self, cycle_id: str, snapshot: dict, record: dict) -> bool:
+        """Commit snapshot and output record together; conflicting replays fail."""
+        if not isinstance(cycle_id, str) or not cycle_id.strip():
+            raise ValueError("cycle_id must be a nonempty string")
+        if not isinstance(snapshot, dict) or not isinstance(record, dict):
+            raise ValueError("snapshot and record must be objects")
+        encoded = _json(record)
+        con = self.connection
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            self._write_cycle(cycle_id, snapshot)
+            previous = con.execute("SELECT record_json FROM canonical_outputs WHERE cycle_id=?", (cycle_id,)).fetchone()
             if previous:
-                if previous[0] != digest:
-                    raise ValueError("conflicting replay for existing cycle")
+                if previous[0] != encoded:
+                    raise ValueError("conflicting canonical replay for existing cycle")
                 con.commit()
                 return False
-            con.execute("INSERT INTO cycles VALUES (?,?,?,?,?)", (cycle_id, _now(), digest, document, OBSERVATION_VERSION))
-            for quote in snapshot.get("quotes", []):
-                self._insert_observation(cycle_id, quote)
-            for day, coverage in snapshot.get("coverage", {}).get("per_night", {}).items():
-                con.execute("INSERT INTO coverage VALUES (?,?,?)", (cycle_id, day, _json(coverage)))
+            con.execute("INSERT INTO canonical_outputs VALUES (?,?)", (cycle_id, encoded))
             con.commit()
             return True
         except BaseException:
             con.rollback()
             raise
+
+    def restore_cycle_projection(self, cycle_id: str, snapshot: dict) -> None:
+        """Restore an independent cache projection from an authoritative copy.
+
+        A database containing a canonical record for this cycle cannot be
+        overwritten here. Deletions and re-insertion share one transaction.
+        """
+        if not isinstance(cycle_id, str) or not cycle_id.strip() or not isinstance(snapshot, dict):
+            raise ValueError("cycle_id and snapshot are required")
+        con = self.connection
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if con.execute("SELECT 1 FROM canonical_outputs WHERE cycle_id=?", (cycle_id,)).fetchone():
+                raise ValueError("cannot replace a canonical cycle")
+            con.execute("DELETE FROM cycle_observations WHERE cycle_id=?", (cycle_id,))
+            con.execute("DELETE FROM coverage WHERE cycle_id=?", (cycle_id,))
+            con.execute("DELETE FROM cycles WHERE cycle_id=?", (cycle_id,))
+            con.execute("DELETE FROM provenance WHERE observation_id NOT IN (SELECT observation_id FROM cycle_observations)")
+            con.execute("DELETE FROM observations WHERE observation_id NOT IN (SELECT observation_id FROM cycle_observations)")
+            self._write_cycle(cycle_id, snapshot)
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+
+    def read_canonical(self, cycle_id: str | None = None) -> dict | None:
+        """Read the requested, or most recently committed, canonical record."""
+        if cycle_id is None:
+            row = self.connection.execute("SELECT record_json FROM canonical_outputs ORDER BY rowid DESC LIMIT 1").fetchone()
+        else:
+            row = self.connection.execute("SELECT record_json FROM canonical_outputs WHERE cycle_id=?", (cycle_id,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def _insert_observation(self, cycle_id: str, quote: dict) -> None:
         required = ("property_id", "checkin", "checkout", "guests", "currency", "retrieved_at")
@@ -129,7 +193,9 @@ class MarketCache:
         # Semantic key includes stay, occupancy, currency, time and all supported
         # room/rate characteristics; differing prices/statuses are never overwritten.
         fields = (*required, "room_type", "max_guests", "rate_plan", "refundable", "breakfast_included",
-                  "tax_included", "mandatory_fees", "price_semantics", "available", "price")
+                  "tax_included", "mandatory_fees", "price_semantics", "available", "price",
+                  "conversion", "converted", "original_amount", "original_currency", "conversion_rate",
+                  "conversion_as_of", "conversion_source")
         key_data = {field: quote.get(field) for field in fields}
         key_data["retrieved_at"] = timestamp
         key = _digest(key_data)
@@ -178,6 +244,7 @@ class MarketCache:
             old = [row[0] for row in con.execute(
                 "SELECT cycle_id FROM cycles WHERE created_at < ?", (cutoff,))]
             for cycle_id in old:
+                con.execute("DELETE FROM canonical_outputs WHERE cycle_id=?", (cycle_id,))
                 con.execute("DELETE FROM cycle_observations WHERE cycle_id=?", (cycle_id,))
                 con.execute("DELETE FROM coverage WHERE cycle_id=?", (cycle_id,))
                 con.execute("DELETE FROM cycles WHERE cycle_id=?", (cycle_id,))

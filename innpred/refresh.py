@@ -80,6 +80,9 @@ class RobotsPolicy:
         best = -1
         self.delay = 0.0
         self.rules: list[tuple[int, bool, tuple[list[str], bool]]] = []
+        self._provenance: dict[tuple[int, bool, tuple[tuple[str, ...], bool]], dict] = {}
+        self.user_agent = token
+        self.matched_agents: set[str] = set()
         for names, entries in groups:
             score = max((0 if name == "*" else len(name) for name in names
                          if name == "*" or name == token), default=-1)
@@ -88,6 +91,10 @@ class RobotsPolicy:
             if score > best:
                 best, self.delay = score, 0.0
                 self.rules.clear()
+                self._provenance.clear()
+                self.matched_agents.clear()
+            matched = sorted(name for name in names if name == "*" or name == token)
+            self.matched_agents.update(matched)
             for kind, value in entries:
                 if kind == "crawl-delay":
                     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
@@ -105,18 +112,41 @@ class RobotsPolicy:
                     anchored = value.endswith("$")
                     pattern = _robots_text(value[:-1] if anchored else value)
                     specificity = len(re.sub(r"%[0-9A-F]{2}", "x", pattern.replace("*", "")))
-                    self.rules.append((specificity, kind == "allow", (pattern.split("*"), anchored)))
+                    pieces = pattern.split("*")
+                    self.rules.append((specificity, kind == "allow", (pieces, anchored)))
+                    key = (specificity, kind == "allow", (tuple(pieces), anchored))
+                    self._provenance.setdefault(key, {"directive": kind, "value": value,
+                                                      "user_agents": matched})
         self.rules.sort(key=lambda rule: (rule[0], rule[1]), reverse=True)
 
-    def permits(self, url: str) -> bool:
+    def decision(self, url: str, *, authorization_confirmed: bool | None = None,
+                 retry_after_header: str | None = None,
+                 retry_after_seconds: float | None = None) -> dict:
+        """Return REP evidence; a robots allowance is not authorization.
+
+        Retry-After is caller-supplied response evidence, distinct from both the
+        refresh cooldown and crawl-delay. No request or waiting occurs here.
+        """
+        if authorization_confirmed is not None and type(authorization_confirmed) is not bool:
+            raise ValueError("invalid authorization attestation")
+        if retry_after_header is not None and not isinstance(retry_after_header, str):
+            raise ValueError("invalid Retry-After header")
+        if retry_after_seconds is not None and (isinstance(retry_after_seconds, bool)
+                or not isinstance(retry_after_seconds, (int, float))
+                or not math.isfinite(retry_after_seconds) or retry_after_seconds < 0):
+            raise ValueError("invalid Retry-After seconds")
         parts = urlsplit(url)
         target = _robots_text((parts.path or "/") + ("?" + parts.query if parts.query else ""))
-        for _, allow, (pieces, anchored) in self.rules:
+        matched_rule = None
+        allowed = True
+        for specificity, allow, (pieces, anchored) in self.rules:
             if not target.startswith(pieces[0]):
                 continue
             if len(pieces) == 1:
                 if not anchored or target == pieces[0]:
-                    return allow
+                    allowed = allow
+                    matched_rule = self._provenance[(specificity, allow, (tuple(pieces), anchored))]
+                    break
                 continue
             position, end = len(pieces[0]), len(target)
             remaining = pieces[1:]
@@ -134,8 +164,19 @@ class RobotsPolicy:
                     break
                 position = index + len(piece)
             else:
-                return allow
-        return True
+                allowed = allow
+                matched_rule = self._provenance[(specificity, allow, (tuple(pieces), anchored))]
+                break
+        return {"allowed": allowed, "authorization_confirmed": authorization_confirmed,
+                "robots_rule": dict(matched_rule) if matched_rule is not None else None,
+                "robots_user_agent": self.user_agent,
+                "robots_matched_agents": sorted(self.matched_agents),
+                "crawl_delay": self.delay,
+                "retry_after_header": retry_after_header,
+                "retry_after_seconds": retry_after_seconds}
+
+    def permits(self, url: str) -> bool:
+        return self.decision(url)["allowed"]
 
 
 @dataclass(frozen=True)
@@ -144,6 +185,8 @@ class AcquisitionPolicyState:
     status: str
     reason: str
     retry_after: float = 0.0
+    authorization_confirmed: bool | None = None
+    recovery_source: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in {"permitted", "deferred", "rate_limited", "blocked",
@@ -154,14 +197,23 @@ class AcquisitionPolicyState:
         if (isinstance(self.retry_after, bool) or not isinstance(self.retry_after, (int, float))
                 or not math.isfinite(self.retry_after) or self.retry_after < 0):
             raise ValueError("invalid acquisition policy retry_after")
+        if self.authorization_confirmed is not None and type(self.authorization_confirmed) is not bool:
+            raise ValueError("invalid authorization attestation")
+        if self.recovery_source not in {None, "state", "lock_marker", "archive"}:
+            raise ValueError("invalid recovery source")
 
     @property
     def allowed(self) -> bool:
         return self.status == "permitted"
 
     def as_dict(self) -> dict:
-        return {"status": self.status, "reason": self.reason, "retry_after": self.retry_after,
-                "allowed": self.allowed}
+        result = {"status": self.status, "reason": self.reason, "retry_after": self.retry_after,
+                  "allowed": self.allowed}
+        if self.authorization_confirmed is not None:
+            result["authorization_confirmed"] = self.authorization_confirmed
+        if self.recovery_source is not None:
+            result["recovery_source"] = self.recovery_source
+        return result
 
 
 @dataclass(frozen=True)
@@ -170,11 +222,14 @@ class RefreshDecision:
     retry_after: float
     reason: str
     last_scrape_at: float | None
+    authorization_confirmed: bool | None = None
+    recovery_source: str | None = None
 
     def policy_state(self) -> AcquisitionPolicyState:
         status = "permitted" if self.allowed else (
             "blocked" if self.reason in {"invalid_state", "missing_state", "state_error"} else "deferred")
-        return AcquisitionPolicyState(status, self.reason, self.retry_after)
+        return AcquisitionPolicyState(status, self.reason, self.retry_after,
+                                      self.authorization_confirmed, self.recovery_source)
 
 
 class RefreshGate:
@@ -187,7 +242,10 @@ class RefreshGate:
     """
 
     def __init__(self, path: Path, minimum_seconds: int, *, clock: Callable[[], float] = time.time,
-                 fallback_last_scrape: Callable[[], float | None] | None = None):
+                 fallback_last_scrape: Callable[[], float | None] | None = None,
+                 authorization_confirmed: bool | None = None):
+        if authorization_confirmed is not None and type(authorization_confirmed) is not bool:
+            raise ValueError("invalid authorization attestation")
         if type(minimum_seconds) is not int or minimum_seconds < 1:
             raise ValueError("refresh minimum must be a positive integer")
         self.path = Path(path).expanduser().resolve()
@@ -195,6 +253,8 @@ class RefreshGate:
         self.minimum = float(minimum_seconds)
         self.clock = clock
         self.fallback_last_scrape = fallback_last_scrape
+        self.authorization_confirmed = authorization_confirmed
+        self._recovery_source: str | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initial_state: str | None = None
         self._marker_last: float | None = None
@@ -218,7 +278,10 @@ class RefreshGate:
 
     @contextmanager
     def _locked(self):
-        with self.lock_path.open("a+", encoding="utf-8") as lock:
+        # O_APPEND would force marker rewrites to the end despite seek(0),
+        # leaving an invalid marker and potentially hiding a newer reservation.
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "r+", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 lock.seek(0)
@@ -243,6 +306,7 @@ class RefreshGate:
         if reason == "first_run":
             return {}, None, None, reason
         if self._marker_last is not None:
+            self._recovery_source = "lock_marker"
             return {}, self._marker_last, self._marker_cycle, "recovered_state"
         if self.fallback_last_scrape is not None:
             try:
@@ -251,10 +315,12 @@ class RefreshGate:
                 moment = None
             if isinstance(moment, (int, float)) and not isinstance(moment, bool) \
                     and math.isfinite(moment) and moment >= 0:
+                self._recovery_source = "archive"
                 return {}, float(moment), None, "recovered_state"
         return {}, None, None, reason
 
     def _state(self) -> tuple[dict, float | None, str | None, str]:
+        self._recovery_source = None
         if self._initial_state == "state_error":
             return self._recovered("state_error")
         try:
@@ -279,6 +345,7 @@ class RefreshGate:
         cycle = data.get("cycle_id")
         if not isinstance(cycle, str) or not cycle:
             cycle = None
+        self._recovery_source = "state"
         return data, last, cycle, "ok"
 
     def _eligible(self, now: float, last: float | None, cycle: str | None,
@@ -308,7 +375,10 @@ class RefreshGate:
         moment = self._moment(now)
         with self._locked():
             _, last, cycle, reason = self._state()
-            return self._eligible(moment, last, cycle, None, reason)
+            decision = self._eligible(moment, last, cycle, None, reason)
+            return RefreshDecision(decision.allowed, decision.retry_after, decision.reason,
+                                   decision.last_scrape_at, self.authorization_confirmed,
+                                   self._recovery_source)
 
     def claim(self, cycle_id: str, now: float | None = None) -> RefreshDecision:
         """Reserve one scrape, atomically recording its start time."""
@@ -334,4 +404,5 @@ class RefreshGate:
                 marker.flush()
                 os.fsync(marker.fileno())
             return RefreshDecision(decision.allowed, decision.retry_after, decision.reason,
-                                   moment if decision.allowed else last)
+                                   moment if decision.allowed else last, self.authorization_confirmed,
+                                   self._recovery_source)

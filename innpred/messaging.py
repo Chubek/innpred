@@ -1,4 +1,11 @@
-"""JSON-addressed envelopes and a plain multiprocessing router."""
+"""JSON-addressed envelopes and a multiprocessing router.
+
+The optional SQLite inbox records a message before send returns and retains it
+until explicit recipient acknowledgement. Queue writes and side effects are
+not transactional: delivery can repeat, and acknowledging before a side effect
+can lose it. A sender killed during enqueue may not know whether it committed;
+SQLite and its storage must themselves remain available and durable.
+"""
 from __future__ import annotations
 
 import json
@@ -66,11 +73,13 @@ class Envelope:
 class BusClient:
     """Use only the shared ingress and this sender's addressed inbox."""
 
-    def __init__(self, sender: str, ingress: Queue, inbox: Queue, blotter: Blotter) -> None:
+    def __init__(self, sender: str, ingress: Queue, inbox: Queue, blotter: Blotter,
+                 message_journal_file: Path | None = None) -> None:
         self.sender = sender
         self._ingress = ingress
         self._inbox = inbox
         self._blotter = blotter
+        self._journal = MessageJournal(message_journal_file) if message_journal_file is not None else None
 
     def send(
         self, recipient: str, topic: str, payload: dict, cycle_id: str = "-", correlation_id: str | None = None,
@@ -93,6 +102,9 @@ class BusClient:
             message_id = signature({"sender": self.sender, "recipient": recipient, "topic": topic,
                                     "cycle_id": cycle_id, "correlation_id": correlation_id, "payload": body})
         envelope = Envelope(self.sender, recipient, topic, body, cycle_id, message_id, _now(), attempt)
+        if self._journal is not None:
+            # The database commit, not the asynchronous Queue feeder, is acceptance.
+            self._journal.enqueue(envelope)
         self._ingress.put(envelope.to_dict())
         self.note("message.sent", cycle_id, detail=_message_detail(envelope))
         return message_id
@@ -111,8 +123,19 @@ class BusClient:
         if envelope.recipient != self.sender:
             self.note("message.wrong_recipient", envelope.cycle_id, status="error", detail=_message_detail(envelope))
             return None
+        if not self.is_pending(envelope):
+            return None
         self.note("message.received", envelope.cycle_id, detail=_message_detail(envelope))
         return envelope
+
+    def is_pending(self, envelope: Envelope) -> bool:
+        """Check whether a queued durable delivery still needs handling."""
+        return self._journal is None or self._journal.is_pending(envelope.message_id)
+
+    def ack(self, envelope: Envelope) -> None:
+        """Acknowledge after handling and persisting required successor messages."""
+        if self._journal is not None:
+            self._journal.ack(envelope.message_id, self.sender)
 
     def note(self, event: str, cycle_id: str = "-", status: str = "ok", detail: dict | None = None) -> None:
         """Append one local diagnostic event to the shared ring."""
@@ -120,6 +143,8 @@ class BusClient:
 
     def close(self) -> None:
         """Close this client's blotter; leave queue lifetimes to the supervisor."""
+        if self._journal is not None:
+            self._journal.close()
         self._blotter.close()
 
 
@@ -131,6 +156,54 @@ def _note(blotter: Blotter, sender: str, event: str, cycle_id: str = "-", status
 def _message_detail(envelope: Envelope) -> dict:
     return {"sender": envelope.sender, "recipient": envelope.recipient, "topic": envelope.topic,
             "message_id": envelope.message_id, "attempt": envelope.attempt}
+
+
+class MessageJournal:
+    """SQLite-backed accepted ingress and unacknowledged addressed inboxes.
+
+    Rows are retained as acknowledgement tombstones to suppress stable-ID
+    retries; this optional database grows until managed by the operator.
+    Multiple processes use independent connections and SQLite transactions.
+    """
+
+    def __init__(self, path: Path):
+        path = Path(path).expanduser().resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(str(path), timeout=30)
+        self.connection.execute("PRAGMA busy_timeout=30000")
+        self.connection.execute("PRAGMA journal_mode=WAL")
+        self.connection.execute("PRAGMA synchronous=FULL")
+        self.connection.execute("CREATE TABLE IF NOT EXISTS messages ("
+                                "message_id TEXT PRIMARY KEY, recipient TEXT NOT NULL, "
+                                "envelope TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)")
+        self.connection.commit()
+
+    def enqueue(self, message: Envelope) -> bool:
+        encoded = json.dumps(message.to_dict(), allow_nan=False, separators=(",", ":"))
+        with self.connection:
+            result = self.connection.execute(
+                "INSERT OR IGNORE INTO messages(message_id,recipient,envelope) VALUES (?,?,?)",
+                (message.message_id, message.recipient, encoded))
+        return result.rowcount == 1
+
+    def ack(self, message_id: str, recipient: str) -> bool:
+        with self.connection:
+            result = self.connection.execute(
+                "UPDATE messages SET acknowledged=1 WHERE message_id=? AND recipient=? AND acknowledged=0",
+                (message_id, recipient))
+        return result.rowcount == 1
+
+    def pending(self) -> list[Envelope]:
+        rows = self.connection.execute(
+            "SELECT envelope FROM messages WHERE acknowledged=0 ORDER BY rowid").fetchall()
+        return [Envelope.from_dict(json.loads(row[0])) for row in rows]
+
+    def is_pending(self, message_id: str) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM messages WHERE message_id=? AND acknowledged=0", (message_id,)).fetchone() is not None
+
+    def close(self) -> None:
+        self.connection.close()
 
 
 class DedupCache:
@@ -203,13 +276,32 @@ class DedupCache:
 
 def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, stop_event: Event,
                 *, journal_path: Path | None = None, journal_max_bytes: int = 0,
-                journal_files: int = 0, dedup_path: Path | None = None) -> None:
+                journal_files: int = 0, dedup_path: Path | None = None,
+                message_journal_file: Path | None = None) -> None:
     """Route solely by recipient and log routing outcomes; drain on stop."""
     blotter = Blotter(blotter_dir, journal_path=journal_path, journal_max_bytes=journal_max_bytes,
                       journal_files=journal_files)
     seen = DedupCache(dedup_path)
+    durable = MessageJournal(message_journal_file) if message_journal_file is not None else None
+    delivered: set[str] = set()
+    delivered_recent: deque[str] = deque()
+
+    def mark_delivered(message_id: str) -> None:
+        if len(delivered_recent) == _DEDUP_LIMIT:
+            delivered.discard(delivered_recent.popleft())
+        delivered_recent.append(message_id)
+        delivered.add(message_id)
+
     try:
         _note(blotter, "broker", "broker.started")
+        if durable is not None:
+            for message in durable.pending():
+                target = inboxes.get(message.recipient)
+                if target is not None:
+                    target.put(message.to_dict())
+                    mark_delivered(message.message_id)
+                    _note(blotter, "broker", "broker.replayed", message.cycle_id,
+                          detail=_message_detail(message))
         while True:
             try:
                 raw = ingress.get(timeout=0.25)
@@ -223,9 +315,23 @@ def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, st
                 _note(blotter, "broker", "broker.invalid", status="error")
                 continue
             detail = _message_detail(message)
+            if durable is not None:
+                durable.enqueue(message)
             target = inboxes.get(message.recipient)
             if target is None:
+                # No inbox can accept this address. Keep the unacknowledged row
+                # for a later topology rather than silently discarding it.
                 _note(blotter, "broker", "broker.unknown_recipient", message.cycle_id, "error", detail)
+            elif durable is not None:
+                # Raw ingress is accepted only after its journal transaction. A
+                # replay deliberately ignores the old routed-ID dedup cache.
+                if message.message_id in delivered or not durable.is_pending(message.message_id):
+                    _note(blotter, "broker", "broker.duplicate", message.cycle_id, "skipped", detail)
+                    continue
+                target.put(message.to_dict())
+                mark_delivered(message.message_id)
+                seen.add(message.message_id, time.time())
+                _note(blotter, "broker", "broker.routed", message.cycle_id, detail=detail)
             elif message.message_id in seen:
                 _note(blotter, "broker", "broker.duplicate", message.cycle_id, "skipped", detail)
             else:
@@ -234,5 +340,7 @@ def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, st
                 _note(blotter, "broker", "broker.routed", message.cycle_id, detail=detail)
         _note(blotter, "broker", "broker.stopped")
     finally:
+        if durable is not None:
+            durable.close()
         seen.close()
         blotter.close()

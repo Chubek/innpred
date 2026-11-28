@@ -59,8 +59,27 @@ def _read_occupancy(config: Config) -> dict:
 
     stdout = run_hook(config.logistics_script, cwd=config.profile.parent, timeout=30,
                       writable_paths=getattr(config, "hook_writable_paths", ()),
-                      sandbox=getattr(config, "hook_sandbox", True))
+                      sandbox=getattr(config, "hook_sandbox", True),
+                      allowed_site_packages=getattr(config, "hook_allowed_site_packages", ()),
+                      network=getattr(config, "hook_network", False),
+                      uid=getattr(config, "hook_uid", None))
     return _validate_occupancy(json.loads(stdout))
+
+
+def _occupancy_poll(config: Config, baseline: dict | None) -> tuple[dict, bool, dict | None]:
+    """Read journal events against the accepted baseline without committing it."""
+    snapshot = _read_occupancy(config)
+    events = getattr(config, "occupancy_events_file", None)
+    cursor_file = getattr(config, "occupancy_events_cursor_file", None)
+    if events is None or cursor_file is None:
+        return snapshot, _changed(baseline, snapshot, config), None
+    from .occupancy import read_events
+
+    latest, event_changed, cursor = read_events(events, cursor_file, baseline)
+    # A detected event sequence, including a reversal, supplies its latest state.
+    if event_changed and latest is not None:
+        snapshot = latest
+    return snapshot, event_changed or _changed(baseline, snapshot, config), cursor
 
 
 def _changed(previous: dict | None, current: dict, config: Config) -> bool:
@@ -354,7 +373,8 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
                       journal_max_bytes=getattr(config, "event_journal_max_bytes", 0),
                       journal_files=getattr(config, "event_journal_files", 0))
     try:
-        client = BusClient(name, ingress, inbox, blotter)
+        client = BusClient(name, ingress, inbox, blotter,
+                           getattr(config, "message_journal_file", None))
     except Exception:
         blotter.close()
         raise
@@ -372,17 +392,20 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
             topic = message.topic
             try:
                 if topic == "shutdown":
+                    client.ack(message)
                     return
                 if topic == "ping":
                     responses = [(message.sender, "pong", {"worker": name})]
                     status = "ok"
                 elif name == "occupancy" and topic in ("poll", "tick"):
-                    latest_state = _read_occupancy(config)
+                    latest_state, event_changed, cursor = _occupancy_poll(
+                        config, message.payload.get("baseline", baseline))
                     force = topic == "tick"
-                    changed = force or _changed(message.payload.get("baseline", baseline), latest_state, config)
+                    changed = force or event_changed
                     notice_topic = "occupancy.changed" if changed else "occupancy.unchanged"
                     responses = [("supervisor", notice_topic, {
                         "occupancy": latest_state, "signature": signature(latest_state), "force": force,
+                        "events_changed": event_changed, "occupancy_cursor": cursor,
                     })]
                     status = "ok"
                 elif topic == _STAGE_TOPICS[name]:
@@ -422,6 +445,7 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
                         status = "ok"
                 else:
                     client.note("worker.ignored", cycle_id, status="ignored", detail={"topic": topic})
+                    client.ack(message)
                     continue
 
                 checkpoint = message.payload.get("_checkpoint")
@@ -449,8 +473,10 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
                     "topic": topic, "message_id": message.message_id,
                     "elapsed_ms": round((monotonic() - started) * 1000, 2),
                 })
+                client.ack(message)
             except Exception as exc:
                 _report_error(client, name, message, exc)
+                client.ack(message)
     finally:
         try:
             client.note("worker.stopped")

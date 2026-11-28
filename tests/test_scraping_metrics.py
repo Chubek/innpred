@@ -23,7 +23,7 @@ def _profile(tmp_path: Path, *, booking: bool = False):
     source = {"provider": "booking_page" if booking else "file", "property_type": "Hotel",
               "latitude": 40.73, "longitude": -73.99, "currency": "USD", "max_guests": 4}
     if booking:
-        source.update(url="https://www.booking.com/hotel/us/own.html", respect_robots=True,
+        source.update(url="https://www.booking.com/hotel/us/own.html", respect_robots=True, authorization_confirmed=True,
                       search_url_template="https://www.booking.com/searchresults.html?checkin={checkin}&checkout={checkout}&group_adults={guests}",
                       max_requests=8, max_pages=3, request_delay_seconds=0, retry_attempts=0)
     else:

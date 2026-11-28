@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from innpred.parsers import MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_SCRIPT_BYTES, offers, parse_amount, records
+from innpred.parsers import (MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_SCRIPT_BYTES, coordinates,
+                             offers, parse_amount, property_type, records, type_key)
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "parse"
@@ -156,6 +157,30 @@ def test_offer_traversal_is_bounded_and_cycles_are_safe():
     record["offers"] = [None] * 10001
     assert offers(record, diagnostics=diagnostics) == []
     assert diagnostics[-1]["reason"] == "node_limit"
+
+
+def test_taxonomy_aliases_do_not_collapse_distinct_lodging_types():
+    assert type_key("Bed & Breakfast") == type_key("BedAndBreakfast")
+    assert type_key("holiday home") == type_key("VacationRental")
+    assert type_key("Guest House") == type_key("GuestHouse")
+    assert type_key("Hotel") != type_key("LodgingBusiness")
+    assert property_type({"@type": ["LodgingBusiness", "GuestHouse"]}) == "GuestHouse"
+    assert coordinates({"latitude": float("nan"), "longitude": 0}) is None
+    assert coordinates({"latitude": True, "longitude": 0}) is None
+
+
+def test_explicit_rate_terms_are_preserved_without_inference():
+    record = json.loads((FIXTURES / "synthetic-offers.json").read_text(encoding="utf-8"))
+    record["offers"][0].update(roomCategory="suite", ratePlan="flexible", refundable=True,
+                                breakfastIncluded=False, taxIncluded=True)
+    del record["offers"][0]["tax_included"]
+    quote = offers(record)[0]
+    assert (quote["room_category"], quote["rate_plan"], quote["refundable"],
+            quote["breakfast_included"], quote["tax_included"]) == ("suite", "flexible", True, False, True)
+    record["offers"][0]["breakfast_included"] = True
+    diagnostics = []
+    assert offers(record, diagnostics=diagnostics) == []
+    assert diagnostics[0]["reason"] == "conflicting_offer_fields"
 
 
 def test_crossed_out_card_offer_is_not_harvested():

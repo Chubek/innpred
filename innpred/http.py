@@ -58,6 +58,8 @@ class FetchResult:
     redirects: tuple[str, ...] = ()
     retrieved_at: str | None = None
     size: int | None = None
+    # Operator-declared evidence level, not independently verified by transport.
+    live_evidence_level: str = "synthetic_only"
 
 
 Fetch = Callable[[str], str | bytes | FetchResult]
@@ -82,6 +84,17 @@ class PermanentHTTPError(FetchError):
 
 class PolicyError(FetchError):
     code = "policy_denied"
+
+
+class AuthorizationError(PolicyError):
+    """The operator has not attested to independent authorization."""
+    code = "authorization_required"
+
+
+def require_authorization(config: Config) -> None:
+    """Fail closed even for injected transports; robots permission is separate."""
+    if getattr(config, "authorization_confirmed", False) is not True:
+        raise AuthorizationError("source.authorization_confirmed attestation is required before public document requests")
 
 
 class RateLimitError(FetchError):
@@ -157,6 +170,8 @@ class PublicHTTP:
 
     def __init__(self, config: Config, fetch: Fetch | None = None, *, used: int = 0, wait_until: float = 0.0):
         self.config = config
+        self.authorization_confirmed = getattr(config, "authorization_confirmed", False) is True
+        self.live_evidence_level = getattr(config, "live_evidence_level", "synthetic_only")
         self.fetch = fetch
         self.request_count = used
         self.fetched_urls: list[str] = []
@@ -229,6 +244,9 @@ class PublicHTTP:
             self.wait_until = time.monotonic() + interval
             try:
                 result = self._transport(url, limit, robots=robots)
+                # The configured level is an operator declaration, not a transport
+                # inference; an injected result cannot upgrade it.
+                result = replace(result, live_evidence_level=self.live_evidence_level)
                 self.last_result = result
                 code = result.status
                 if is_challenge(result.text) or is_challenge_url(result.url or url):
@@ -320,6 +338,7 @@ class PublicHTTP:
     def get(self, url: str) -> tuple[str, str]:
         """Return HTML and its effective URL, checking every redirect hop."""
         url = booking_url(url)
+        require_authorization(self.config)
         if self.blocked:
             raise PolicyError("public access denied; further requests stopped")
         if self._deferred_error is not None:

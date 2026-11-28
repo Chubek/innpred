@@ -167,7 +167,7 @@ def _booking_profile(tmp_path: Path, *, search_pages: int = 2) -> Path:
                 "max_requests": 30, "request_delay_seconds": 0, "retry_attempts": 0,
                 "timeout_seconds": 2, "respect_robots": True, "property_type": "Hotel",
                 "latitude": 40.73, "longitude": -73.99, "radius_km": 5.0, "currency": "USD",
-                "max_guests": 4, "user_agent": "innpred-test/1.0"},
+                "max_guests": 4, "user_agent": "innpred-test/1.0", "authorization_confirmed": True},
         forecast={"guests": 2, "guest_counts": [2, 3], "nights": 2, "start_date": "2030-06-14"},
         paths={"blotter_dir": "blotter"},
     )
@@ -445,6 +445,50 @@ def test_conflicting_same_url_ids_are_not_admitted(tmp_path: Path):
     result = discover(config, fetch)
     assert result["candidates"] == []
     assert result["coverage"]["properties_rejected"]["identity_conflict"] == 1
+
+
+def test_offline_nightly_coverage_distinguishes_unknown_unavailable_and_stale(tmp_path: Path):
+    feed = _offline_feed()
+    feed["properties"] = [dict(feed["properties"][1], property_id=f"p{i}",
+                                url=f"https://example.invalid/{i}") for i in range(1, 6)]
+    base = {"date": "2030-06-14", "guests": 2, "currency": "USD", "max_guests": 4}
+    feed["quotes"] = [
+        dict(base, property_id="p1", available=True, price=100, observed_at="2000-01-01T00:00:00+00:00"),
+        dict(base, property_id="p2", available=False),
+        dict(base, property_id="p3", available=True, price=120),
+        dict(base, property_id="p4", available=None, price=99),
+    ]
+    config = load(_file_profile(tmp_path, feed))
+    discovery = discover(config)
+    result = fetch_quotes(config, discovery, ["2030-06-14", "2030-06-15"], [2, 3])
+    night = result["coverage"]["per_night"]["2030-06-14"]
+    assert {key: night[key] for key in ("eligible_properties", "observed_properties", "priced_properties",
+            "unavailable_properties", "unknown_availability", "missing_properties", "stale_observations",
+            "rejected_offers", "request_failures", "budget_omissions")} == {
+        "eligible_properties": 5, "observed_properties": 4, "priced_properties": 1,
+        "unavailable_properties": 1, "unknown_availability": 3, "missing_properties": 1,
+        "stale_observations": 1, "rejected_offers": 1, "request_failures": 0, "budget_omissions": 0}
+    assert result["coverage"]["per_night"]["2030-06-15"]["unknown_availability"] == 5
+    assert all(q["property_id"] != "p5" for q in result["quotes"])
+
+
+def test_conflicting_feed_identities_are_rejected_in_both_orders(tmp_path: Path):
+    feed = _offline_feed()
+    first = feed["properties"][1]
+    second = dict(first, url="https://example.invalid/other")
+    for rows in ([first, second], [second, first]):
+        feed["properties"] = rows
+        config = load(_file_profile(tmp_path, feed))
+        result = discover(config)
+        assert result["candidates"] == []
+        assert result["coverage"]["properties_rejected"]["identity_conflict"] == 2
+
+
+def test_invalid_coordinates_cannot_fall_back_to_declared_distance(tmp_path: Path):
+    config = load(_file_profile(tmp_path, _offline_feed()))
+    raw = {"property_id": "p", "name": "P", "property_type": "Hotel", "latitude": 91,
+           "longitude": 0, "distance_km": 1, "max_guests": 4}
+    assert _candidate(raw, config, (40.73, -73.99), "Hotel", source="file")[1] == "missing_or_invalid_distance"
 
 
 def test_booking_quote_rejects_conflicting_property_identity(tmp_path: Path):

@@ -111,11 +111,13 @@ class _Topology:
         self.ingress = self.ctx.Queue()
         self.inboxes = {name: self.ctx.Queue() for name in (*WORKERS, "supervisor")}
         self.stop_event = self.ctx.Event()
-        self.bus = BusClient("supervisor", self.ingress, self.inboxes["supervisor"], blotter)
+        self.bus = BusClient("supervisor", self.ingress, self.inboxes["supervisor"], blotter,
+                             getattr(config, "message_journal_file", None))
         self.router = self.ctx.Process(
             name="broker", target=broker_main,
             args=(self.ingress, self.inboxes, config.blotter_dir, self.stop_event),
-            kwargs={**journal, "dedup_path": getattr(config, "message_dedup_file", None)},
+            kwargs={**journal, "dedup_path": getattr(config, "message_dedup_file", None),
+                    "message_journal_file": getattr(config, "message_journal_file", None)},
         )
         self.workers = {
             name: self.ctx.Process(name=name, target=worker_main,
@@ -248,8 +250,13 @@ def run(config: Config) -> int:
             gate = None
             if config.provider == "booking_page":
                 state = config.refresh_state_file or config.profile.parent / "refresh-state.json"
-                gate = RefreshGate(state, config.refresh_interval_seconds,
-                                   fallback_last_scrape=_cache_last_scrape(config))
+                from inspect import signature as callable_signature
+
+                gate_options = {"fallback_last_scrape": _cache_last_scrape(config)}
+                # W11 adds this evidence argument; tolerate older deployments.
+                if "authorization_confirmed" in callable_signature(RefreshGate).parameters:
+                    gate_options["authorization_confirmed"] = getattr(config, "authorization_confirmed", False)
+                gate = RefreshGate(state, config.refresh_interval_seconds, **gate_options)
                 if config.once:
                     decision = gate.due()
                     horizon = horizon_dates(config.start_date, config.nights)
@@ -307,6 +314,22 @@ def _cache_last_scrape(config: Config) -> Callable[[], float | None]:
     return read
 
 
+def _accept_cycle(config: Config, cycle: _Cycle) -> None:
+    """Commit output before advancing the event cursor; failure leaves it replayable.
+
+    The two durable writes are independent. A crash after output commit but
+    before cursor commit can repeat the event; neither implies exactly-once work.
+    """
+    from .commit import commit_cycle
+    from .occupancy import commit_cursor
+
+    commit_cycle(config, cycle.cycle_id)
+    cursor = cycle.payload.get("occupancy_cursor")
+    cursor_file = getattr(config, "occupancy_events_cursor_file", None)
+    if cursor is not None and cursor_file is not None and not commit_cursor(cursor_file, cursor):
+        raise OSError("occupancy event cursor commit failed")
+
+
 def _supervise(config: Config, stop_deadline: Callable[[], float | None],
                gate: RefreshGate | None) -> int:
     config.blotter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -320,6 +343,8 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
     restarts = dict.fromkeys(WORKERS, 0)
     next_tick = next_poll = time.monotonic()
     saved = _load_state(state_file)
+    if state_file.exists() and not saved:
+        raise ValueError(f"invalid supervisor state: {state_file}")
     active: _Cycle | None = _restore_cycle(saved.get("active"))
     waiting: _Cycle | None = _restore_cycle(saved.get("waiting"))
     startup_pending = active is None and waiting is None
@@ -355,6 +380,10 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         bus.send("auditor", "audit.record", {**pending.failure, "event": "cycle.error", "status": "error"},
                                  pending.cycle_id)
                 if active is not None and active.failure is None:
+                    # A crash can occur after the cycle state was saved but
+                    # before its first send. Resume from the persisted stage.
+                    if active.attempt == 0:
+                        active.attempt = 1
                     active.start(bus, checkpoint)
                     persist()
                 if deferred_once is not None:
@@ -459,11 +488,22 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         if waiting is not None:
                             active, waiting = waiting, None
                             active.payload.setdefault("acquisition_started_at", _now())
+                            # Persist a replayable checkpoint and cycle before
+                            # dispatch: a fast worker may act before send returns.
+                            atomic_json(checkpoint, {"cycle_id": active.cycle_id, "recipient": "occupancy",
+                                                     "topic": "cycle.start", "payload": active.payload})
+                            persist()
                             active.start(bus, checkpoint)
-                            baseline = active.payload["occupancy"]
+                            # Keep the prior accepted baseline until output and
+                            # cursor commit; active remains durable while running.
                             persist()
                     # Forecast scheduling and occupancy polling do not depend on the scrape gate.
-                    if deferred_once is None and waiting is None and check is None and (not config.once or active is None):
+                    # With an event journal, wait until the active cycle commits
+                    # its cursor before polling again; this avoids queueing the same
+                    # uncommitted event batch as a second cycle.
+                    event_busy = active is not None and getattr(config, "occupancy_events_file", None) is not None
+                    if (deferred_once is None and waiting is None and check is None and not event_busy
+                            and (not config.once or active is None)):
                         forced = startup_pending or now >= next_tick
                         if forced or now >= next_poll:
                             check = _OccupancyCheck(uuid4().hex, forced, now)
@@ -476,10 +516,16 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                 notice = bus.receive()
                 if notice is None:
                     continue
+                if not bus.is_pending(notice):
+                    continue
+                # Supervisor state changes below are persisted before acknowledgement.
+                # The finally block is intentionally avoided: early terminal errors
+                # leave the message replayable on the next generation.
                 if (deferred_once == notice.cycle_id and notice.sender == "auditor"
                         and notice.topic == "cycle.audited" and notice.payload.get("event") == "acquisition.deferred"):
                     deferred_once = None
                     persist()
+                    bus.ack(notice)
                     return 0
                 if deferred_once == notice.cycle_id and notice.topic == "cycle.error":
                     _report(f"deferred acquisition audit failed: {notice.payload}")
@@ -489,6 +535,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                 pending = (check if check and notice.cycle_id == check.cycle_id else
                            active if active and notice.cycle_id == active.cycle_id else None)
                 if pending is None:
+                    bus.ack(notice)
                     continue
                 audit_event = (notice.payload.get("event", "cycle.done") if notice.sender == "auditor"
                                and notice.topic == "cycle.audited" else None)
@@ -500,6 +547,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         if pending.failed_at is None:
                             pending.failed_at = time.monotonic()
                             pending.failure = notice.payload
+                        bus.ack(notice)
                         continue
                     # A failed auditor cannot acknowledge persistence. Its own
                     # error is terminal and is also recorded in the blotter.
@@ -514,8 +562,10 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                     else:
                         active = None
                     persist()
+                    bus.ack(notice)
                     continue
                 if pending.failed_at is not None:
+                    bus.ack(notice)
                     continue
                 if pending is check:
                     if notice.sender == "occupancy" and notice.topic in (
@@ -528,10 +578,14 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                                 return 1
                             current = signature(occupancy)
                             comparison = active.occupancy_signature if active else last_signature
-                            if check.forced or current != comparison:
-                                waiting = _Cycle(check.cycle_id, {"occupancy": occupancy, "force": check.forced}, current)
+                            # Journal changes are compared with the last committed
+                            # cursor, so a changed notice must survive reversal.
+                            if check.forced or current != comparison or notice.payload.get("events_changed"):
+                                waiting = _Cycle(check.cycle_id, {"occupancy": occupancy, "force": check.forced,
+                                                 "occupancy_cursor": notice.payload.get("occupancy_cursor")}, current)
                                 persist()
                         check = None
+                    bus.ack(notice)
                     continue
                 if notice.sender == "publisher" and notice.topic == "cycle.done":
                     bus.note("scraping.summary", active.cycle_id, status=notice.payload.get("status", "ok"),
@@ -541,18 +595,22 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                 elif audit_event == "cycle.done":
                     active.audited = True
                 if active.done and active.audited:
-                    from .commit import commit_cycle
-
                     try:
-                        commit_cycle(config, active.cycle_id)
+                        _accept_cycle(config, active)
                     except (OSError, ValueError, TypeError) as exc:
                         _report(f"cycle commit failed: {exc}")
-                        status = 1
+                        # Keep the durable cycle and checkpoint for recovery.
+                        return 1
                     last_signature = active.occupancy_signature
+                    baseline = active.payload["occupancy"]
                     active = None
                     persist()
+                    bus.ack(notice)
                     if config.once:
                         return status
+                else:
+                    persist()
+                    bus.ack(notice)
         finally:
             topology.close()
     return 1 if config.once else status

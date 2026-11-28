@@ -101,6 +101,9 @@ def _read_feed(config: Config) -> dict:
                           timeout=config.timeout_seconds,
                           writable_paths=getattr(config, "hook_writable_paths", ()),
                           sandbox=getattr(config, "hook_sandbox", True),
+                          allowed_site_packages=getattr(config, "hook_allowed_site_packages", ()),
+                          network=getattr(config, "hook_network", False),
+                          uid=getattr(config, "hook_uid", None),
                           label="trusted provider script")
         result = json.loads(stdout, parse_constant=invalid_constant)
     if not isinstance(result, dict):
@@ -152,6 +155,11 @@ def _candidate(record: dict, config: Config, anchor: tuple[float, float] | None,
     if not ident or not name or (base and not url):
         return None, "missing_property_identity"
     geo = coordinates(record)
+    # A malformed explicit coordinate must not be hidden by a feed's distance.
+    geo_raw = record.get("geo") if "geo" in record else record
+    declared_geo = ("geo" in record or "latitude" in record or "longitude" in record)
+    if declared_geo and (not isinstance(geo_raw, dict) or geo is None):
+        return None, "missing_or_invalid_distance"
     distance = (distance_km(anchor, geo) if anchor and geo else
                 _number(record.get("distance_km")) if source in _OFFLINE else None)
     if distance is None or not math.isfinite(distance) or distance < 0:
@@ -202,11 +210,27 @@ def _authorized_discovery(config: Config, result: dict) -> None:
     rejected: Counter[str] = Counter()
     seen_ids, seen_urls = set(), set()
     properties = feed.get("properties", [])
+    # Conflicting ID-to-URL declarations are ambiguous, not aliases. Preflight
+    # the entire feed so neither ordering nor a rejected duplicate selects one.
+    id_urls: dict[str, set[str]] = {}
+    url_ids: dict[str, set[str]] = {}
+    for raw in properties:
+        if not isinstance(raw, dict):
+            continue
+        ident, key = _identifier(raw), _url_key(_string(raw.get("url")))
+        if ident and key:
+            id_urls.setdefault(ident, set()).add(key)
+            url_ids.setdefault(key, set()).add(ident)
+    conflicting_ids = {ident for ident, urls in id_urls.items() if len(urls) > 1}
+    conflicting_urls = {key for key, ids in url_ids.items() if len(ids) > 1}
     for index, raw in enumerate(properties):
         if not isinstance(raw, dict):
             result["errors"].append({"stage": "discovery", "row": index, "error": "property must be an object"})
             continue
         ident, key = _identifier(raw), _url_key(_string(raw.get("url")))
+        if ident in conflicting_ids or key in conflicting_urls:
+            rejected["identity_conflict"] += 1
+            continue
         if (source_id and ident == source_id) or (source_url and key == source_url):
             rejected["own_property"] += 1
             continue
@@ -268,7 +292,9 @@ def _page(client: PublicHTTP, url: str, errors: list[dict], stage: str) -> tuple
 def _http_coverage(client: PublicHTTP) -> dict:
     return {"requests": client.request_count, "budget": client.config.max_requests,
             "budget_exhausted": client.request_count >= client.config.max_requests,
-            "blocked": client.blocked, "next_request_at": client.wait_until}
+            "blocked": client.blocked, "next_request_at": client.wait_until,
+            "authorization_confirmed": getattr(client, "authorization_confirmed", False),
+            "live_evidence_level": getattr(client, "live_evidence_level", "synthetic_only")}
 
 
 @contextmanager
@@ -376,6 +402,7 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
         errors.append({"stage": "search", "error": str(exc)})
         urls = []
     coverage["search_pages_planned"] = len(urls)
+    coverage["discovery_dates_requested"] = []
     pending: dict[str, list[tuple[dict, str]]] = {}
     rejected: Counter[str] = Counter()
     conflict_keys: set[str] = set()
@@ -385,6 +412,9 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
                 or coverage["search_pages_requested"] >= config.max_pages):
             break
         coverage["search_pages_requested"] += 1
+        requested_day = dict(parse_qsl(urlsplit(url).query)).get("checkin")
+        if requested_day and requested_day not in coverage["discovery_dates_requested"]:
+            coverage["discovery_dates_requested"].append(requested_day)
         before = len(errors)
         items, effective = _page(client, url, errors, "search")
         if len(errors) == before:
@@ -489,6 +519,7 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
                         cache.put_property(candidate, stamp, candidate.get("provenance", {}))
         except (OSError, ValueError, sqlite3.Error) as exc:
             errors.append({"stage": "registry", "error": str(exc)})
+    coverage["search_pages_omitted"] = max(0, coverage["search_pages_planned"] - coverage["search_pages_requested"])
     coverage.update(properties_seen=len(pending), properties_encountered=appearances,
                     properties_unique=len(pending), properties_verified=len(result["candidates"]) - registry_retained,
                     properties_deduplicated=rejected["duplicate"], properties_registry_retained=registry_retained,
@@ -624,13 +655,21 @@ def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int
             source_stamp = retrieved_at
         observation = bool(source_stamp and not (source == "innpred_ingestion"))
         ingested = retrieved_at or None
+    # These terms are declarations, not inferred defaults. Malformed terms cannot
+    # be used as evidence of equivalence between rate plans.
+    for field in ("refundable", "breakfast_included", "tax_included", "fees_included"):
+        if field in raw and raw[field] is not None and type(raw[field]) is not bool:
+            return None, "invalid_rate_terms"
+    for field in ("room_category", "rate_plan"):
+        if field in raw and raw[field] is not None and not isinstance(raw[field], str):
+            return None, "invalid_rate_terms"
     quote = {"property_id": candidate["property_id"], "date": checkin, "checkin": checkin, "checkout": checkout,
              "currency": code, "price": price, "available": available, "max_guests": limit, "guests": party,
              "room_type": _string(raw.get("room_type", raw.get("roomType"))) or candidate.get("room_type", ""),
              "url": url, "retrieved_at": source_stamp,
              "observed_at": declared or None, "ingested_at": ingested or None,
              "timestamp_source": source, "timestamp_is_observation": observation}
-    for field in ("rate_plan", "refundable", "breakfast_included", "tax_included", "fees_included",
+    for field in ("room_category", "rate_plan", "refundable", "breakfast_included", "tax_included", "fees_included",
                   "mandatory_fees", "price_semantics", "provenance", "parser_version", "timestamp_source",
                   "retrieved_at_source", "observed_at", "ingested_at", "timestamp_is_observation"):
         if field in raw:
@@ -641,7 +680,7 @@ def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int
 def quote_key(quote: dict) -> tuple:
     """Identify equivalent observations regardless of retrieval timestamp or tracking URL."""
     return tuple(str(quote.get(key, "")) for key in ("property_id", "date", "guests", "currency", "available", "price",
-                      "max_guests", "room_type", "rate_plan", "refundable", "breakfast_included",
+                      "max_guests", "room_type", "room_category", "rate_plan", "refundable", "breakfast_included",
                       "tax_included", "fees_included", "mandatory_fees", "price_semantics", "retrieved_at"))
 
 
@@ -659,6 +698,11 @@ def _authorized_quotes(config: Config, discovery: dict, result: dict, stays: dic
     earlier = discovery["coverage"]
     coverage.update(provider_coverage=feed.get("coverage", {}), feed_snapshot=signature(feed))
     rejected: Counter[str] = Counter()
+    per_night = coverage["per_night"] = {
+        day: {"rejected_offers": 0, "request_failures": 0, "budget_omissions": 0}
+        for day in stays
+    }
+    observed_by_day: dict[str, set[str]] = {day: set() for day in stays}
     raw_quotes = feed.get("quotes", [])
     for index, raw in enumerate(raw_quotes):
         if not isinstance(raw, dict):
@@ -670,15 +714,26 @@ def _authorized_quotes(config: Config, discovery: dict, result: dict, stays: dic
             matches.add(ident)
         if len(matches) != 1:
             rejected["ambiguous_property_reference" if matches else "not_a_comparable_property"] += 1
+            raw_day = raw.get("date") or raw.get("checkin") or raw.get("checkinDate")
+            if isinstance(raw_day, str) and raw_day in per_night:
+                per_night[raw_day]["rejected_offers"] += 1
             continue
         candidate = by_id[next(iter(matches))]
-        quote, reason = comparable_quote(raw, candidate, stays, currency_code(config.currency),
+        raw_day = raw.get("date") or raw.get("checkin") or raw.get("checkinDate")
+        if isinstance(raw_day, str) and raw_day in observed_by_day:
+            observed_by_day[raw_day].add(candidate["property_id"])
+        quote, reason = comparable_quote(raw, candidate, stays,
+                                         None if getattr(config, "convert_currencies", False) else currency_code(config.currency),
                                          retrieved_at=stamp,
                                          require_timestamp=getattr(config, "require_quote_timestamp", False))
         if quote is None:
             rejected[reason] += 1
+            raw_day = raw.get("date") or raw.get("checkin") or raw.get("checkinDate")
+            if isinstance(raw_day, str) and raw_day in per_night:
+                per_night[raw_day]["rejected_offers"] += 1
         else:
             result["quotes"].append(quote)
+    coverage["_observed_by_day"] = {day: sorted(ids) for day, ids in observed_by_day.items()}
     unpriced = sum(quote["available"] and quote["price"] is None for quote in result["quotes"])
     coverage.update(quotes_seen=len(raw_quotes), quotes_rejected=dict(rejected), available_without_price=unpriced,
                     same_feed_snapshot=coverage["feed_snapshot"] == earlier.get("feed_snapshot"))
@@ -714,9 +769,12 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
     coverage = result["coverage"]
     errors = result["errors"]
     currency = currency_code(config.currency)
+    quote_currency = None if getattr(config, "convert_currencies", False) else currency
     per_night = coverage["per_night"] = {}
+    observed_by_day: dict[str, set[str]] = {day: set() for day in stays}
 
     def harvest(item: dict, candidate: dict, day: str, priced: set[str]) -> None:
+        observed_by_day[day].add(candidate["property_id"])
         declared_id = _identifier(item)
         if (declared_id and candidate["property_id"] != _url_key(candidate["url"])
                 and declared_id != candidate["property_id"]):
@@ -733,7 +791,7 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
         for raw in parsed:
             raw = dict(raw, provenance={"parser": raw.get("_parser", "json_ld_offer"),
                                         "property": "enclosing_record", "context": "direct"})
-            quote, reason = comparable_quote(raw, candidate, {day: stays[day]}, currency,
+            quote, reason = comparable_quote(raw, candidate, {day: stays[day]}, quote_currency,
                                              public=True, retrieved_at=stamp)
             if quote is None:
                 rejected[reason] += 1
@@ -747,7 +805,7 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
     for day, (checkout, guests) in stays.items():
         per_night[day] = {"search_pages_requested": 0, "search_pages_fetched": 0,
                           "property_pages_requested": 0, "priced_properties": 0,
-                          "budget_omissions": 0}
+                          "rejected_offers": 0, "request_failures": 0, "budget_omissions": 0}
         try:
             searches = [(url, None) for url in _search_urls(config, day, checkout, guests)]
         except ValueError as exc:
@@ -805,9 +863,48 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
         night["priced_properties"] = len(priced_by_day[day])
         if client.request_count >= config.max_requests:
             night["budget_omissions"] = len(queues[day])
+    coverage["_observed_by_day"] = {day: sorted(ids) for day, ids in observed_by_day.items()}
     coverage.update(complete=False, http=_http_coverage(client), quotes_rejected=dict(rejected),
                     budget_strategy=config.budget_strategy)
     result["fetched_urls"] = client.fetched_urls
+
+
+def _summarize_nights(config: Config, discovery: dict, result: dict,
+                      stays: dict[str, tuple[str, int]]) -> None:
+    """Describe candidate-night evidence; these counts overlap and are not inventory claims."""
+    coverage = result["coverage"]
+    nights = coverage.setdefault("per_night", {})
+    observed_by_day = coverage.pop("_observed_by_day", {})
+    now = datetime.now(timezone.utc)
+    max_age = getattr(config, "observation_max_age_seconds", 86400)
+    for day, (_, guests) in stays.items():
+        night = nights.setdefault(day, {})
+        eligible = {p["property_id"] for p in discovery.get("candidates", [])
+                    if isinstance(p, dict) and isinstance(p.get("property_id"), str)
+                    and (p.get("max_guests") is None or
+                         (type(p.get("max_guests")) is int and p["max_guests"] >= guests))}
+        observations = [q for q in result["quotes"] if q.get("date") == day and q.get("property_id") in eligible]
+        observed = ({q["property_id"] for q in observations} | set(observed_by_day.get(day, ()))) & eligible
+        fresh = []
+        stale = set()
+        for quote in observations:
+            try:
+                age = (now - parse_timestamp(quote.get("retrieved_at"))).total_seconds()
+            except (ValueError, TypeError):
+                continue
+            if age > max_age:
+                stale.add(quote["property_id"])
+            elif age >= -1:
+                fresh.append(quote)
+        priced = {q["property_id"] for q in fresh if q.get("available") is True and q.get("price") is not None}
+        unavailable = {q["property_id"] for q in fresh if q.get("available") is False} - priced
+        night.update(eligible_properties=len(eligible), observed_properties=len(observed),
+                     priced_properties=len(priced), unavailable_properties=len(unavailable),
+                     unknown_availability=len(eligible - priced - unavailable),
+                     missing_properties=len(eligible - observed), stale_observations=len(stale))
+        night.setdefault("rejected_offers", 0)
+        night.setdefault("request_failures", 0)
+        night.setdefault("budget_omissions", 0)
 
 
 def fetch_quotes(config: Config, discovery: dict, horizon: list[str], guest_counts: list[int],
@@ -830,6 +927,7 @@ def fetch_quotes(config: Config, discovery: dict, horizon: list[str], guest_coun
                               nights_requested=len(stays),
                               nights_priced=len({q["date"] for q in unique.values() if q["available"] and q["price"] is not None}))
     result["quotes"] = list(unique.values())
+    _summarize_nights(config, discovery, result, stays)
     if result["errors"]:
         result["coverage"]["complete"] = False
     return result

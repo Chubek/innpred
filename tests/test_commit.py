@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from datetime import datetime, timezone
 import subprocess
 import sys
 from pathlib import Path
@@ -9,8 +11,10 @@ from pathlib import Path
 import pytest
 
 import innpred.util as util
-from innpred.commit import (commit_cycle, pending_manifest, repair_cycle_commit,
+from innpred.cache import MarketCache
+from innpred.commit import (_retain, commit_cycle, pending_manifest, repair_cycle_commit,
                             verify_cycle_commit)
+from innpred.journal import EventJournal
 from innpred.config import load
 from innpred.util import atomic_batch, read_json, recover_batch
 
@@ -71,6 +75,62 @@ def test_cycle_commit_verify_and_repair(tmp_path: Path):
     assert repaired["status"] == "ok" and "forecast" in repaired["restored"]
     assert read_json(tmp_path / "forecast.json")["status"] == "ok"
     assert not pending_manifest(config).exists()
+
+
+def test_canonical_commit_repairs_missing_and_corrupt_projections(tmp_path: Path):
+    config = replace(_config(tmp_path), canonical_output_db=tmp_path / "canonical.sqlite")
+    snapshot = {"quotes": [], "coverage": {"per_night": {}}}
+    with MarketCache(config.market_cache_file) as cache:
+        cache.write_cycle("c1", snapshot)
+    commit_cycle(config, "c1")
+    with MarketCache(config.canonical_output_db) as cache:
+        record = cache.read_canonical("c1")
+        assert record["market"] == cache.read_cycle("c1") == snapshot
+        assert set(record["documents"]) == {"forecast", "model", "audit"}
+    config.cycle_commit_file.unlink()
+    config.output_file.unlink()
+    config.model_file.write_text("{}", encoding="utf-8")
+    drift = verify_cycle_commit(config)
+    assert set(drift["mismatched"]) == {"commit", "forecast", "model"}
+    assert repair_cycle_commit(config)["status"] == "ok"
+    assert read_json(config.output_file)["status"] == "ok"
+    with MarketCache(config.market_cache_file) as cache:
+        cache.connection.execute("UPDATE cycles SET snapshot_json='{}' WHERE cycle_id='c1'")
+        cache.connection.commit()
+    assert "market" in verify_cycle_commit(config)["mismatched"]
+    assert repair_cycle_commit(config)["status"] == "ok"
+    assert commit_cycle(config, "c1")["commit"] == "committed"
+
+
+def test_retention_conservative_dates_and_rotated_backups(tmp_path: Path):
+    config = replace(_config(tmp_path), audit_retention_days=10,
+                     event_journal_retention_days=10, audit_backup_dir=tmp_path / "backups",
+                     event_journal_files=2)
+    audit = {"records": [{"recorded_at": "2020-01-01T00:00:00Z"},
+                         {"recorded_at": "not-a-date"}, {"recorded_at": "2030-01-01T00:00:00Z"}]}
+    write_json_file(config.audit_file, audit)
+    journal = EventJournal(config.event_journal_file, files=2)
+    journal.append({"created_at": "2020-01-01T00:00:00Z", "event": "old"})
+    journal.append({"created_at": "bad", "event": "unknown"})
+    now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    _retain(replace(config, audit_retention_days=0, event_journal_retention_days=0), now=now)
+    assert read_json(config.audit_file) == audit
+    _retain(config, now=now)
+    assert len(read_json(config.audit_file)["records"]) == 2
+    assert [row["event"] for row in journal.read()] == ["unknown"]
+    for _ in range(3):
+        write_json_file(config.audit_file, audit)
+        _retain(config, now=now)
+    backups = list(config.audit_backup_dir.glob("audit.json-*"))
+    assert len(backups) == 2
+    assert read_json(next(path for path in backups if path.suffix == ".1")) == audit
+    assert len(list(config.audit_backup_dir.glob("events.jsonl-*"))) == 1
+    journal.append({"created_at": "2020-01-01T00:00:00Z", "event": "rotated"})
+    with journal._locked():
+        journal._rotate()
+    _retain(config, now=now)
+    assert [row["event"] for row in journal.read()] == ["unknown"]
+    assert len(list(config.audit_backup_dir.glob("events.jsonl.1-*"))) == 1
 
 
 def test_cli_verify_and_repair_after_offline_cycle(tmp_path: Path, offline_examples: dict[str, Path],

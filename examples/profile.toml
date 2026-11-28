@@ -15,8 +15,17 @@ request_delay_seconds = 3.0
 retry_attempts = 2
 timeout_seconds = 15.0
 respect_robots = true  # Required for the built-in provider; not a grant of authorization.
+# authorization_confirmed = true  # Attest independent permission; never a robots bypass.
+# compatibility_capture_dir = "sanitized-captures"  # Operator-supplied, authorized captures only.
+# live_evidence_level = "synthetic_only"  # Or authorized_capture / live_verified; declare evidence honestly.
+# convert_currencies = false  # Opt in only with explicit, provenance-bearing rates.
+# currency_conversions = [{from = "EUR", to = "USD", rate = 1.1, as_of = "2030-01-01T00:00:00Z", source = "operator-declared"}]
+# hook_allowed_site_packages = ["example_package"]  # Trusted imports only.
+# hook_network = false  # Network remains denied by default.
+# hook_uid = 1000  # Optional privilege drop; platform support required.
 discovery_date_offsets = [0, 3, 6]  # Bounded representative nights; not exhaustive.
 budget_strategy = "coverage_first"
+# coverage_strategy = "coverage_first"  # Or balanced / horizon_fair; agree with budget_strategy if both set.
 registry_freshness_seconds = 604800
 observation_max_age_seconds = 86400
 robots_cache_seconds = 21600
@@ -65,11 +74,20 @@ market_cache_file = "market-cache-live.sqlite3"
 # message_dedup_file = "message-dedup.sqlite3"
 # market_cache_retention_days = 90
 # hook_writable_paths = ["/srv/innpred/hook-cache"]
+# occupancy_events_file = "occupancy-events.jsonl"
+# occupancy_events_cursor_file = "occupancy-events-cursor.json"
+# message_journal_file = "message-journal.sqlite3"
+# canonical_output_db = "canonical-output.sqlite3"
+# audit_backup_dir = "audit-backups"
+# audit_retention_days = 0  # 0 keeps history.
+# event_journal_retention_days = 0  # 0 keeps history.
 
 [model]
 # history_file = "authorized-history.json"
 l2 = 1.0
 min_training_rows = 8
+# backtest_folds = 5
+# backtest_min_training_rows = 8  # Defaults to min_training_rows.
 
 [triggers]
 # Absolute change (increase or decrease); zero disables the field.

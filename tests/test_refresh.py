@@ -135,6 +135,64 @@ Disallow:
         RobotsPolicy("\ufffd", "agent")
 
 
+def test_robots_decision_evidence_and_default_rule():
+    policy = RobotsPolicy("User-agent: *\nDisallow: /\n"
+                         "User-agent: innpred\nDisallow: /private*\n"
+                         "Allow: /private/public$\nCrawl-delay: 2.5\n", "InnPRED/1.0")
+    denied = policy.decision("https://booking.com/private/a", authorization_confirmed=False,
+                             retry_after_header="120", retry_after_seconds=120)
+    assert denied == {"allowed": False, "authorization_confirmed": False,
+                      "robots_rule": {"directive": "disallow", "value": "/private*",
+                                      "user_agents": ["innpred"]},
+                      "robots_user_agent": "innpred", "robots_matched_agents": ["innpred"],
+                      "crawl_delay": 2.5, "retry_after_header": "120",
+                      "retry_after_seconds": 120}
+    allowed = policy.decision("https://booking.com/private/public", authorization_confirmed=True)
+    assert allowed["allowed"] and allowed["robots_rule"]["directive"] == "allow"
+    unmatched = policy.decision("https://booking.com/other")
+    assert unmatched["allowed"] and unmatched["robots_rule"] is None
+    assert unmatched["retry_after_header"] is None and unmatched["authorization_confirmed"] is None
+    with pytest.raises(ValueError):
+        policy.decision("https://booking.com/", retry_after_seconds=float("nan"))
+    with pytest.raises(ValueError):
+        policy.decision("https://booking.com/", authorization_confirmed=1)
+    with pytest.raises(RobotsPolicyError):
+        RobotsPolicy("<html>not robots</html>", "innpred")
+
+
+def test_refresh_decision_recovery_evidence(tmp_path: Path):
+    path = tmp_path / "refresh.json"
+    gate = RefreshGate(path, 1800, clock=lambda: 1000, authorization_confirmed=True,
+                       fallback_last_scrape=lambda: 950)
+    first = gate.claim("a")
+    assert first.recovery_source is None
+    assert first.policy_state().as_dict()["authorization_confirmed"] is True
+    assert gate.due().policy_state().as_dict()["recovery_source"] == "state"
+    path.unlink()
+    marker = gate.due()
+    assert marker.recovery_source == "lock_marker" and marker.reason == "cooldown"
+    assert marker.retry_after == 1800
+    gate.lock_path.write_text("initialized\n", encoding="utf-8")
+    archive = gate.due()
+    assert archive.recovery_source == "archive" and archive.reason == "cooldown"
+    assert archive.retry_after == 1750
+    assert gate.due(now=900).reason == "clock_rollback"
+    assert gate.due(now=900).recovery_source == "archive"
+    assert gate.due(now=2750).reason == "recovered_state"
+    assert gate.claim("b", now=2750).recovery_source == "archive"
+    assert gate.due(now=2750).recovery_source == "state"
+    path.unlink()
+    latest_marker = gate.due(now=2750)
+    assert latest_marker.recovery_source == "lock_marker"
+    assert latest_marker.last_scrape_at == 2750 and latest_marker.retry_after == 1800
+    gate.lock_path.write_text("initialized\n", encoding="utf-8")
+    path.write_text("invalid", encoding="utf-8")
+    broken = RefreshGate(path, 1800, fallback_last_scrape=lambda: float("nan"),
+                         authorization_confirmed=False).due(now=3000)
+    assert broken.reason == "invalid_state" and broken.recovery_source is None
+    assert broken.policy_state().as_dict()["authorization_confirmed"] is False
+
+
 def test_policy_state_and_invalid_clock(tmp_path: Path):
     gate = RefreshGate(tmp_path / "gate.json", 1800)
     for bad in (float("nan"), -1, True):

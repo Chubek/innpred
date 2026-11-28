@@ -78,6 +78,7 @@ class _Sample:
     features: list[float]
     target: float
     baseline: float
+    decision_exclusion: str | None = None
 
 
 @dataclass(frozen=True)
@@ -293,6 +294,7 @@ def _history_samples(
             continue
         if decision is not None and day is not None and decision > day:
             provenance["decision_after_stay"] += 1
+            decision_reason = "decision_after_stay"
             decision = None
         features = row.get("features")
         if features is None:
@@ -316,7 +318,7 @@ def _history_samples(
         if not math.isfinite(target):
             exclude("non_finite_target")
             continue
-        result.append(_Sample(decision, day, vector, target, baseline))
+        result.append(_Sample(decision, day, vector, target, baseline, decision_reason))
     result.sort(key=lambda sample: (sample.decision is None, sample.decision or date.min,
                                     sample.stay is None, sample.stay or date.min))
     return _HistorySamples(result, exclusions, provenance, len(records))
@@ -596,8 +598,29 @@ def forecast_trace(
     return result
 
 
+def _residual_band(errors: list[float]) -> dict:
+    """Empirical signed actual-minus-predicted log residuals, not coverage bounds."""
+    ordered = sorted(-error for error in errors)
+
+    def quantile(fraction: float) -> float:
+        position = (len(ordered) - 1) * fraction
+        lower = int(position)
+        upper = min(lower + 1, len(ordered) - 1)
+        return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+    return {"kind": "diagnostic_empirical_residual_quantiles",
+            "calibrated": False, "units": "log_ratio", "rows": len(ordered),
+            "lower_quantile": 0.1, "upper_quantile": 0.9,
+            "lower": quantile(0.1), "upper": quantile(0.9),
+            "caveat": "Retrospective residual diagnostics, not calibrated prediction intervals."}
+
+
 def backtest(config: Config) -> dict:
-    """Compare ridge to market median over successive blocks of decision dates."""
+    """Compare ridge to market median over successive blocks of decision dates.
+
+    Training outcomes must precede the whole block. Feature provenance is supplied
+    by the operator; in particular future realized occupancy must not be supplied.
+    """
     if config.history_file is None or not config.currency:
         raise ValueError("backtest requires model.history_file and source.currency")
     with config.history_file.open(encoding="utf-8") as stream:
@@ -609,42 +632,76 @@ def backtest(config: Config) -> dict:
     samples = _history_samples(history, config.currency, config)
     dated = [s for s in samples.samples if s.decision is not None and s.stay is not None]
     days = sorted({s.decision for s in dated})
+    minimum = getattr(config, "backtest_min_training_rows", config.min_training_rows)
+    requested_folds = getattr(config, "backtest_folds", 5)
+    if (isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1
+            or isinstance(requested_folds, bool) or not isinstance(requested_folds, int)
+            or requested_folds < 1):
+        raise ValueError("backtest folds and minimum training rows must be positive integers")
+    # Provenance exclusions are counted only among otherwise valid samples.
+    provenance_exclusions = {key: sum(sample.decision_exclusion == key for sample in samples.samples)
+                             for key in ("no_decision_date", "invalid_decision_date", "decision_after_stay")}
     report = {"status": "unavailable", "currency": config.currency, "input_rows": len(records),
-              "dated_rows": len(dated), "folds": [], "evaluated_rows": 0}
-    # Use completed stays only, so an earlier booking decision cannot leak a
-    # later realized rate into the training set at the evaluation boundary.
+              "valid_rows": len(samples.samples), "dated_rows": len(dated),
+              "exclusions": samples.exclusions, "provenance_exclusions": provenance_exclusions,
+              "provenance": samples.provenance, "configured_folds": requested_folds,
+              "minimum_training_rows": minimum, "folds": [], "evaluated_rows": 0,
+              "unevaluated_dated_rows": len(dated),
+              "feature_provenance_caveat": "Historical features must be known at decision time; future realized occupancy is not permitted."}
+    # Outcomes from a stay on the boundary are not known at its start.
     completed = sorted(s.stay for s in dated)
-    if len(completed) < config.min_training_rows:
+    if len(completed) < minimum:
         report["reason"] = "insufficient_dated_history"
         return report
-    first = completed[config.min_training_rows - 1]
+    first = completed[minimum - 1]
     remaining = [day for day in days if day > first]
     if not remaining:
         report["reason"] = "no_decisions_after_training_stays"
         return report
-    errors = []
-    baseline = []
-    nfolds = min(5, len(remaining))
+    errors: list[float] = []
+    baseline: list[float] = []
+    total_clamped = 0
+    nfolds = min(requested_folds, len(remaining))
     for i in range(nfolds):
         block = remaining[i * len(remaining) // nfolds:(i + 1) * len(remaining) // nfolds]
-        train = [s for s in dated if s.stay < block[0]]
-        held = [s for s in dated if block[0] <= s.decision <= block[-1]]
-        weights = fit_ridge([s.features for s in train], [s.target for s in train], config.l2)
-        fold_errors = []
-        for sample in held:
-            score = _number(_dot(sample.features, weights))
-            bounded = min(math.log(MAX_MULTIPLIER), max(math.log(MIN_MULTIPLIER), score))
-            fold_errors.append(bounded - sample.target)
-        fold_baseline = [-s.target for s in held]
+        boundary = block[0]
+        train = [s for s in dated if s.decision < boundary and s.stay < boundary]
+        held = [s for s in dated if boundary <= s.decision <= block[-1]]
+        try:
+            weights = fit_ridge([s.features for s in train], [s.target for s in train], config.l2)
+            fold_errors = []
+            clamped_rows = 0
+            for sample in held:
+                score = _number(_dot(sample.features, weights))
+                bounded = min(math.log(MAX_MULTIPLIER), max(math.log(MIN_MULTIPLIER), score))
+                clamped_rows += int(score <= math.log(MIN_MULTIPLIER) or score >= math.log(MAX_MULTIPLIER))
+                fold_errors.append(bounded - sample.target)
+            fold_baseline = [-s.target for s in held]
+            mae, rmse = _validation_metrics(fold_errors)
+            base_mae, base_rmse = _validation_metrics(fold_baseline)
+        except ValueError as exc:
+            report.update(reason="backtest_fit_or_scoring_failed", detail=str(exc), folds=[],
+                          evaluated_rows=0, unevaluated_dated_rows=len(dated))
+            return report
         errors.extend(fold_errors)
         baseline.extend(fold_baseline)
-        report["folds"].append({"first_decision": block[0].isoformat(), "last_decision": block[-1].isoformat(),
+        total_clamped += clamped_rows
+        report["folds"].append({"first_decision": boundary.isoformat(), "last_decision": block[-1].isoformat(),
                                 "training_rows": len(train), "held_rows": len(held),
-                                "ridge_mae_log_ratio": _validation_metrics(fold_errors)[0],
-                                "median_mae_log_ratio": _validation_metrics(fold_baseline)[0]})
+                                "training_decision_date_max": max(s.decision for s in train).isoformat(),
+                                "training_stay_date_max": max(s.stay for s in train).isoformat(),
+                                "excluded_unfinished_training_stays": sum(
+                                    s.decision < boundary and s.stay >= boundary for s in dated),
+                                "ridge_mae_log_ratio": mae, "ridge_rmse_log_ratio": rmse,
+                                "median_mae_log_ratio": base_mae, "median_rmse_log_ratio": base_rmse,
+                                "clamped_rows": clamped_rows, "clamp_rate": clamped_rows / len(held),
+                                "residual_band": _residual_band(fold_errors)})
     if errors:
         mae, rmse = _validation_metrics(errors)
         base_mae, base_rmse = _validation_metrics(baseline)
-        report.update(status="ok", evaluated_rows=len(errors), ridge_mae_log_ratio=mae,
-                      ridge_rmse_log_ratio=rmse, median_mae_log_ratio=base_mae, median_rmse_log_ratio=base_rmse)
+        report.update(status="ok", evaluated_rows=len(errors), unevaluated_dated_rows=len(dated) - len(errors),
+                      ridge_mae_log_ratio=mae, ridge_rmse_log_ratio=rmse,
+                      median_mae_log_ratio=base_mae, median_rmse_log_ratio=base_rmse,
+                      clamped_rows=total_clamped, clamp_rate=total_clamped / len(errors),
+                      residual_band=_residual_band(errors))
     return report

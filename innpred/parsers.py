@@ -10,8 +10,13 @@ from datetime import date, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-TYPES = {"Hotel", "LodgingBusiness", "Hostel", "Motel", "BedAndBreakfast", "Resort", "Apartment", "VacationRental"}
-_TYPE_ALIASES = {"apartmentcomplex": "Apartment", "guesthouse": "GuestHouse", "guesthouses": "GuestHouse"}
+TYPES = {"Hotel", "LodgingBusiness", "Hostel", "Motel", "BedAndBreakfast", "Resort", "Apartment",
+         "VacationRental", "GuestHouse", "Inn", "Cottage", "Campground", "HotelRoom"}
+_TYPE_ALIASES = {"apartmentcomplex": "Apartment", "apartments": "Apartment",
+                 "guesthouses": "GuestHouse", "guesthouse": "GuestHouse",
+                 "bedbreakfast": "BedAndBreakfast", "bandb": "BedAndBreakfast",
+                 "vacationrentals": "VacationRental", "holidayrental": "VacationRental",
+                 "holidayhome": "VacationRental", "holidayhomes": "VacationRental"}
 _TYPE_KEYS = {typ.lower(): typ for typ in TYPES} | _TYPE_ALIASES
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 MAX_SCRIPT_BYTES = 256 * 1024
@@ -398,6 +403,18 @@ def _offer_rejection(raw: dict) -> str:
         values = [raw[key] for key in names if raw.get(key) is not None]
         if len(values) > 1 and any(value != values[0] for value in values[1:]):
             return "conflicting_offer_fields"
+    for snake, camel in (("room_category", "roomCategory"), ("rate_plan", "ratePlan"),
+                         ("breakfast_included", "breakfastIncluded")):
+        if snake in raw and camel in raw and raw[snake] != raw[camel]:
+            return "conflicting_offer_fields"
+    for snake, camel in (("refundable", "refundable"), ("breakfast_included", "breakfastIncluded"),
+                         ("tax_included", "taxIncluded"), ("fees_included", "feesIncluded")):
+        for key in {snake, camel}:
+            if key in raw and raw[key] is not None and type(raw[key]) is not bool:
+                return "invalid_rate_terms"
+    for key in ("room_category", "roomCategory", "rate_plan", "ratePlan"):
+        if key in raw and raw[key] is not None and not isinstance(raw[key], str):
+            return "invalid_rate_terms"
     for key in ("price_unit", "priceUnit", "unitText", "unitCode", "billing_duration"):
         if raw.get(key) not in (None, ""):
             return "unsupported_price_unit"
@@ -508,6 +525,11 @@ def offers(record: dict, *, diagnostics: list[dict] | None = None) -> list[dict]
             offer = dict(raw)
             offer.setdefault("max_guests", capacity(raw) or capacity(item))
             offer.setdefault("room_type", item.get("name"))
+            for snake, camel in (("room_category", "roomCategory"), ("rate_plan", "ratePlan"),
+                                 ("refundable", "refundable"), ("breakfast_included", "breakfastIncluded"),
+                                 ("tax_included", "taxIncluded"), ("fees_included", "feesIncluded")):
+                if snake not in offer and camel in raw:
+                    offer[snake] = raw[camel]
             value = raw.get("price", raw.get("nightlyPrice"))
             if value is not None:
                 offer["price"] = parse_amount(value, locale=raw.get("locale"),

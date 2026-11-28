@@ -267,6 +267,12 @@ def _booking_discovery(config: Config, result: dict, fetch: Fetch | None) -> Non
     errors = result["errors"]
     source_url = booking_url(config.url)
     found, effective = _page(client, source_url, errors, "source_page")
+    if client.blocked:
+        result["coverage"].update(complete=False, http=_http_coverage(client),
+                                   search_pages_planned=0, properties_seen=0,
+                                   properties_rejected={})
+        result["fetched_urls"] = client.fetched_urls
+        return
     own = _match_detail(found, effective) or {}
     kind = config.property_type or property_type(own)
     anchor = _anchor(config, {}, own)

@@ -19,8 +19,16 @@ HOSTS = {"booking.com", "www.booking.com"}
 _REDIRECTS = {301, 302, 303, 307, 308}
 _TRANSIENT = {429, 500, 502, 503, 504}
 _ACCESS_DENIED = {401, 403, 407, 451}
-_CHALLENGE = re.compile(r'<title[^>]*>\s*(?:access denied|just a moment|captcha|security check)\b|'
-                        r'<form\b[^>]*(?:captcha|challenge-form)', re.I)
+_CHALLENGE = re.compile(
+    r"<title[^>]*>\s*(?:access denied|just a moment|captcha|security check)\b|"
+    r"<form\b[^>]*(?:captcha|challenge-form)|"
+    r"\bAwsWafIntegration\b|\bawsWafCookieDomainList\b|\breportChallengeError\b|"
+    r"\bchallenge-container\b|/__challenge_[^\"']*challenge\.js|"
+    r"verify that you(?:'|&#39;|’)?re not a robot|"
+    r"verify that you are not a robot|"
+    r"javascript is disabled[^<]*(?:verify|robot|challenge)",
+    re.I,
+)
 
 
 class FetchError(ValueError):

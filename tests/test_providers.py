@@ -244,6 +244,37 @@ def test_booking_discovery_and_quotes_with_injected_fetch(tmp_path: Path):
     assert any("checkin=2030-06-15" in url and "group_adults=3" in url for url in quote_search_urls)
 
 
+def test_aws_waf_challenge_is_reported_and_stops(tmp_path: Path):
+    config = load(_booking_profile(tmp_path))
+    challenge = (
+        '<html><head><title></title><script>'
+        "window.awsWafCookieDomainList = ['booking.com'];</script>"
+        '<script src="https://www.booking.com/__challenge_test/challenge.js"></script>'
+        '</head><body><div id="challenge-container"></div>'
+        "<noscript>In order to continue, we need to verify that you're not a robot.</noscript>"
+        '</body></html>'
+    )
+    requested: list[str] = []
+
+    def fetch(url: str) -> str:
+        requested.append(url)
+        if url == "https://www.booking.com/robots.txt":
+            return "User-agent: *\nAllow: /\nCrawl-delay: 0\n"
+        if url == "https://www.booking.com/hotel/us/own.html":
+            return challenge
+        raise AssertionError(f"requested after challenge: {url}")
+
+    result = discover(config, fetch)
+    assert result["candidates"] == []
+    assert result["errors"]
+    assert result["errors"][0]["stage"] == "source_page"
+    assert "access challenge" in result["errors"][0]["error"]
+    assert result["coverage"]["http"]["blocked"] is True
+    assert requested == ["https://www.booking.com/robots.txt",
+                         "https://www.booking.com/hotel/us/own.html"]
+    assert result["fetched_urls"] == requested
+
+
 @pytest.mark.parametrize("robots", ["disallow", "unavailable", "invalid"])
 def test_robots_failure_is_fail_closed(tmp_path: Path, robots: str):
     config = load(_booking_profile(tmp_path))

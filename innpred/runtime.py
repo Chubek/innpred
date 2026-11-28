@@ -14,6 +14,7 @@ from uuid import uuid4
 from .blotter import Blotter
 from .config import Config
 from .messaging import BusClient, broker_main
+from .refresh import RefreshGate
 from .util import atomic_json, horizon_dates, read_json, signature
 from .workers import WORKERS, worker_main
 
@@ -116,6 +117,7 @@ class _Cycle:
     attempt: int = 0
     done: bool = False
     audited: bool = False
+    claimed: bool = False
     failed_at: float | None = None
     failure: dict | None = None
 
@@ -143,7 +145,7 @@ def _report(message: str) -> None:
 
 
 def run(config: Config) -> int:
-    """Run hourly and occupancy-triggered cycles, or await one audited cycle."""
+    """Run scheduled/occupancy cycles, or await one audited cycle."""
     stop_at: float | None = None
 
     def stop(_signum: int, _frame: object) -> None:
@@ -155,7 +157,17 @@ def run(config: Config) -> int:
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, stop)
-        return _supervise(config, lambda: stop_at)
+        gate = None
+        if config.provider == "booking_page":
+            state = config.refresh_state_file or config.profile.parent / "refresh-state.json"
+            gate = RefreshGate(state, config.refresh_interval_seconds)
+            if config.once:
+                decision = gate.due()
+                if not decision.allowed:
+                    _report(f"live refresh deferred for {decision.retry_after:.0f}s "
+                            f"(minimum {config.refresh_interval_seconds}s)")
+                    return 0
+        return _supervise(config, lambda: stop_at, gate)
     except (OSError, OverflowError, RuntimeError, ValueError) as exc:
         _report(str(exc))
         return 1
@@ -164,13 +176,15 @@ def run(config: Config) -> int:
             signal.signal(sig, handler)
 
 
-def _supervise(config: Config, stop_deadline: Callable[[], float | None]) -> int:
+def _supervise(config: Config, stop_deadline: Callable[[], float | None],
+               gate: RefreshGate | None) -> int:
     config.blotter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".replay-", dir=config.blotter_dir) as directory:
-        return _run_topologies(config, stop_deadline, Path(directory))
+        return _run_topologies(config, stop_deadline, Path(directory), gate)
 
 
-def _run_topologies(config: Config, stop_deadline: Callable[[], float | None], checkpoint_dir: Path) -> int:
+def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
+                    checkpoint_dir: Path, gate: RefreshGate | None) -> int:
     restarts = dict.fromkeys(WORKERS, 0)
     next_tick = next_poll = time.monotonic()
     startup_pending = True
@@ -241,25 +255,55 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None], c
                         _report(f"cycle or occupancy check {pending.cycle_id} timed out")
                         return 1
                 if stop_at is None:
+                    refresh_due, retry_after = True, 0.0
+                    if gate is not None:
+                        decision = gate.due()
+                        refresh_due, retry_after = decision.allowed, decision.retry_after
+                        if not refresh_due and config.once:
+                            _report(f"live refresh deferred for {retry_after:.0f}s "
+                                    f"(minimum {config.refresh_interval_seconds}s)")
+                            return 0
                     if active is None and waiting is not None:
-                        active, waiting = waiting, None
-                        active.payload.update(horizon=horizon_dates(config.start_date, config.nights),
-                                              guest_counts=list(config.guest_counts))
-                        active.start(bus, checkpoint)
-                        baseline = active.payload["occupancy"]
+                        if gate is not None and not waiting.claimed:
+                            claim = gate.claim(waiting.cycle_id)
+                            if not claim.allowed:
+                                bus.note("refresh.deferred", waiting.cycle_id, status="deferred",
+                                         detail={"retry_after_seconds": claim.retry_after,
+                                                  "reason": claim.reason})
+                                if config.once:
+                                    _report(f"live refresh deferred for {claim.retry_after:.0f}s")
+                                    return 0
+                                last_signature = waiting.occupancy_signature
+                                baseline = waiting.payload["occupancy"]
+                                waiting = None
+                                refresh_due, retry_after = False, claim.retry_after
+                            else:
+                                waiting.claimed = True
+                        else:
+                            waiting.claimed = True
+                        if waiting is not None:
+                            active, waiting = waiting, None
+                            active.payload.update(horizon=horizon_dates(config.start_date, config.nights),
+                                                  guest_counts=list(config.guest_counts))
+                            active.start(bus, checkpoint)
+                            baseline = active.payload["occupancy"]
                     # An accepted occupancy snapshot is queued behind the active
                     # cycle. Do not send another check that could replace it.
                     if waiting is None and check is None and (not config.once or active is None):
                         # Startup must reserve a forced cycle even if the
                         # worker replies occupancy.unchanged.
                         forced = startup_pending or now >= next_tick
-                        if forced or now >= next_poll:
+                        if refresh_due and (forced or now >= next_poll):
                             check = _OccupancyCheck(uuid4().hex, forced, now)
                             bus.send("occupancy", "tick" if forced else "poll", {"baseline": baseline}, check.cycle_id)
                             startup_pending = False
                             if forced:
                                 next_tick = now + config.interval_seconds
                             next_poll = now + config.poll_seconds
+                        elif not refresh_due:
+                            wait = max(retry_after, 0.01)
+                            next_tick = now + wait
+                            next_poll = now + min(config.poll_seconds, wait)
 
                 notice = bus.receive()
                 if notice is None:

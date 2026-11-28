@@ -153,3 +153,61 @@ def test_dotenv_literal_values_and_no_override(tmp_path: Path, monkeypatch: pyte
 
 def test_dotenv_missing_file_is_empty(tmp_path: Path):
     assert load_dotenv(tmp_path / "absent.env") == {}
+
+
+def _booking_source(**overrides: object) -> dict:
+    source = {
+        "provider": "booking_page",
+        "url": "https://www.booking.com/hotel/us/own.html",
+        "search_url_template": (
+            "https://www.booking.com/searchresults.html?ss=Test&checkin={checkin}"
+            "&checkout={checkout}&group_adults={guests}&offset={offset}"
+        ),
+        "search_pages": 2,
+        "property_type": "Hotel",
+        "latitude": 40.73,
+        "longitude": -73.99,
+    }
+    source.update(overrides)
+    return source
+
+
+def test_browser_transport_and_refresh_floor(tmp_path: Path):
+    profile = write_profile(
+        tmp_path / "browser.toml",
+        source=_booking_source(fetch_mode="browser", browser_wait_until="load"),
+        forecast={"guests": 2, "nights": 2},
+        schedule={"interval_seconds": 3600, "refresh_interval_seconds": 1800, "poll_seconds": 5},
+        paths={"refresh_state_file": "state/refresh.json"},
+    )
+    config = load(profile)
+    assert config.fetch_mode == "browser"
+    assert config.browser_wait_until == "load"
+    assert config.respect_robots is True
+    assert config.interval_seconds == 3600
+    assert config.refresh_interval_seconds == 1800
+    assert config.refresh_state_file == (tmp_path / "state/refresh.json").resolve()
+
+    plain = write_profile(tmp_path / "plain.toml", source=_booking_source(),
+                          forecast={"guests": 2, "nights": 2},
+                          schedule={"interval_seconds": 2400})
+    assert load(plain).refresh_interval_seconds == 2400
+
+
+@pytest.mark.parametrize(
+    "source, schedule, message",
+    [
+        (_booking_source(), {"interval_seconds": 60}, "schedule.interval_seconds"),
+        (_booking_source(), {"refresh_interval_seconds": 1799}, "schedule.refresh_interval_seconds"),
+        (_booking_source(fetch_mode="bogus"), None, "source.fetch_mode"),
+        (_booking_source(fetch_mode="browser", browser_wait_until="bogus"), None,
+         "source.browser_wait_until"),
+        (_booking_source(fetch_mode="browser", respect_robots=False), None, "not a robots bypass"),
+    ],
+)
+def test_browser_and_refresh_validation(tmp_path: Path, source: dict, schedule: dict | None,
+                                        message: str):
+    profile = write_profile(tmp_path / "bad.toml", source=source,
+                            forecast={"guests": 2, "nights": 2}, schedule=schedule)
+    with pytest.raises(ValueError, match=message):
+        load(profile)

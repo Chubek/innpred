@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import contextmanager
 import re
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from string import Formatter
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+from .browser import BrowserFetch
 from .config import Config
 from .http import Fetch, PublicHTTP, booking_url
 from .parsers import (capacity, coordinates, distance_km, offers, positive_int,
@@ -253,6 +255,26 @@ def _http_coverage(client: PublicHTTP) -> dict:
             "blocked": client.blocked, "next_request_at": client.wait_until}
 
 
+@contextmanager
+def _http_client(config: Config, fetch: Fetch | None, *, used: int = 0,
+                 wait_until: float = 0.0, blocked: bool = False):
+    """Choose urllib or the optional embedded browser, preserving policy checks."""
+    if fetch is not None:
+        client = PublicHTTP(config, fetch, used=used, wait_until=wait_until)
+        client.blocked = blocked
+        yield client
+        return
+    if config.fetch_mode == "browser":
+        with BrowserFetch(config) as browser:
+            client = PublicHTTP(config, browser, used=used, wait_until=wait_until)
+            client.blocked = blocked
+            yield client
+        return
+    client = PublicHTTP(config, None, used=used, wait_until=wait_until)
+    client.blocked = blocked
+    yield client
+
+
 def _match_detail(items: list[dict], url: str) -> dict | None:
     # Only use an unlabeled record on a property page if it is unambiguous.
     target = _url_key(url)
@@ -263,7 +285,11 @@ def _match_detail(items: list[dict], url: str) -> dict | None:
 
 
 def _booking_discovery(config: Config, result: dict, fetch: Fetch | None) -> None:
-    client = PublicHTTP(config, fetch)
+    with _http_client(config, fetch) as client:
+        _booking_discovery_client(config, result, client)
+
+
+def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) -> None:
     errors = result["errors"]
     source_url = booking_url(config.url)
     found, effective = _page(client, source_url, errors, "source_page")
@@ -494,8 +520,15 @@ def _dated_property_url(url: str, checkin: str, checkout: str, guests: int, curr
 def _booking_quotes(config: Config, discovery: dict, result: dict, stays: dict[str, tuple[str, int]],
                     stamp: str, fetch: Fetch | None) -> None:
     previous = discovery.get("coverage", {}).get("http", {})
-    client = PublicHTTP(config, fetch, used=previous.get("requests", 0), wait_until=previous.get("next_request_at", 0.0))
-    client.blocked = previous.get("blocked") is True
+    with _http_client(config, fetch, used=previous.get("requests", 0),
+                      wait_until=previous.get("next_request_at", 0.0),
+                      blocked=previous.get("blocked") is True) as client:
+        _booking_quotes_client(config, discovery, result, stays, stamp, client)
+
+
+def _booking_quotes_client(config: Config, discovery: dict, result: dict,
+                           stays: dict[str, tuple[str, int]], stamp: str,
+                           client: PublicHTTP) -> None:
     candidates = {candidate["property_id"]: candidate for candidate in discovery["candidates"]}
     by_url = {_url_key(candidate["url"]): candidate for candidate in candidates.values()}
     rejected: Counter[str] = Counter()

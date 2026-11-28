@@ -1,3 +1,5 @@
-# Runtime uses Python >=3.11 standard library only.
-# No third-party runtime dependencies are required.
+# Runtime uses Python >=3.11 standard library only by default.
+# No third-party runtime dependencies are required for urllib/file/script providers.
 # For development and tests: pip install -e '.[test]'
+# Optional embedded-browser transport: pip install -e '.[browser]' && playwright install chromium
+# Alternatively: pip install -r requirements-browser.txt && playwright install chromium

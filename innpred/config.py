@@ -10,6 +10,9 @@ from pathlib import Path
 from string import Formatter
 from urllib.parse import urlsplit
 
+MIN_REFRESH_SECONDS = 1800
+_BROWSER_WAIT_UNTIL = {"commit", "domcontentloaded", "load", "networkidle"}
+
 
 @dataclass(frozen=True)
 class Config:
@@ -52,6 +55,10 @@ class Config:
     once: bool = False
     l2: float = 1.0
     min_training_rows: int = 8
+    fetch_mode: str = "urllib"
+    browser_wait_until: str = "domcontentloaded"
+    refresh_interval_seconds: int = MIN_REFRESH_SECONDS
+    refresh_state_file: Path | None = None
 
 
 def _text(value: object, key: str, *, allow_empty: bool = False) -> str:
@@ -205,13 +212,29 @@ def load(path: str | Path, *, once: bool = False) -> Config:
         raise ValueError("source.respect_robots must be a boolean")
     if provider == "booking_page" and max_requests < search_pages + 1 + int(respect_robots):
         raise ValueError("source.max_requests must allow the subject page, search pages, and initial robots check when enabled")
+    fetch_mode = _text(source.get("fetch_mode", "urllib"), "source.fetch_mode").lower()
+    if fetch_mode not in {"urllib", "browser"}:
+        raise ValueError("source.fetch_mode must be urllib or browser")
+    browser_wait_until = _text(
+        source.get("browser_wait_until", "domcontentloaded"), "source.browser_wait_until"
+    ).lower()
+    if browser_wait_until not in _BROWSER_WAIT_UNTIL:
+        raise ValueError("source.browser_wait_until must be commit, domcontentloaded, load or networkidle")
+    if provider == "booking_page" and fetch_mode == "browser" and not respect_robots:
+        raise ValueError("browser fetch mode requires respect_robots=true; it is not a robots bypass")
+    interval_seconds = _integer(schedule.get("interval_seconds", 3600), "schedule.interval_seconds",
+                                MIN_REFRESH_SECONDS)
+    refresh_interval_seconds = _integer(schedule.get("refresh_interval_seconds", interval_seconds),
+                                        "schedule.refresh_interval_seconds", MIN_REFRESH_SECONDS)
+    refresh_state_file = relative(paths.get("refresh_state_file", "refresh-state.json"),
+                                  "paths.refresh_state_file")
 
     return Config(
         profile=profile, url=url, provider=provider, provider_file=provider_file, provider_script=provider_script,
         search_url_template=search_url_template, search_pages=search_pages,
         property_type=_text(source.get("property_type", ""), "source.property_type", allow_empty=True),
         latitude=latitude, longitude=longitude, guests=guests, guest_counts=guest_counts, nights=nights,
-        start_date=start, interval_seconds=_integer(schedule.get("interval_seconds", 3600), "schedule.interval_seconds"),
+        start_date=start, interval_seconds=interval_seconds,
         poll_seconds=_integer(schedule.get("poll_seconds", 5), "schedule.poll_seconds"),
         occupancy_file=relative(paths.get("occupancy_file", "occupancy.json"), "paths.occupancy_file"),
         logistics_script=optional_path(paths.get("logistics_script"), "paths.logistics_script"),
@@ -231,4 +254,6 @@ def load(path: str | Path, *, once: bool = False) -> Config:
         reservations_trigger=_integer(triggers.get("reservations", 1), "triggers.reservations", 0), once=once,
         l2=_number(model.get("l2", 1.0), "model.l2", 0),
         min_training_rows=_integer(model.get("min_training_rows", 8), "model.min_training_rows"),
+        fetch_mode=fetch_mode, browser_wait_until=browser_wait_until,
+        refresh_interval_seconds=refresh_interval_seconds, refresh_state_file=refresh_state_file,
     )

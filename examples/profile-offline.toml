@@ -16,6 +16,7 @@ start_date = 2030-06-14
 
 [schedule]
 interval_seconds = 3600
+refresh_interval_seconds = 1800
 poll_seconds = 5
 
 [paths]
@@ -24,6 +25,7 @@ output_file = "forecast.json"
 audit_file = "audit.json"
 model_file = "model.json"
 blotter_dir = "/dev/shm/innpred-offline"
+refresh_state_file = "refresh-state.json"
 
 [model]
 history_file = "history.json"

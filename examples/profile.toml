@@ -17,6 +17,10 @@ timeout_seconds = 15.0
 respect_robots = true
 user_agent = "InnPRED (operator contact: pricing@example.invalid)"
 currency = "USD"
+# Optional embedded-browser transport for authorized JS-rendered public pages:
+# fetch_mode = "browser"  # requires pip install -e '.[browser]' && playwright install chromium
+# browser_wait_until = "domcontentloaded"
+# Browser mode requires respect_robots = true and still stops on WAF/CAPTCHA challenges.
 
 [forecast]
 guests = 2
@@ -25,6 +29,7 @@ nights = 7
 
 [schedule]
 interval_seconds = 3600
+refresh_interval_seconds = 1800
 poll_seconds = 5
 
 [paths]
@@ -34,6 +39,7 @@ output_file = "forecast-live.json"
 audit_file = "audit-live.json"
 model_file = "model-live.json"
 blotter_dir = "/dev/shm/innpred"
+refresh_state_file = "refresh-state.json"
 
 [model]
 # history_file = "authorized-history.json"

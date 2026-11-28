@@ -24,6 +24,7 @@ model.json
 occupancy.json
 blotter.mmap
 blotter.lock
+refresh-state.json*
 *.so
 
 # Example inputs are source fixtures, not generated output.

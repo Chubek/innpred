@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -12,8 +13,6 @@ from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .config import Config
-
-Fetch = Callable[[str], str | bytes]
 
 HOSTS = {"booking.com", "www.booking.com"}
 _REDIRECTS = {301, 302, 303, 307, 308}
@@ -29,6 +28,29 @@ _CHALLENGE = re.compile(
     r"javascript is disabled[^<]*(?:verify|robot|challenge)",
     re.I,
 )
+_LOGIN_PATHS = {"/login", "/signin", "/sign-in", "/account/sign-in"}
+
+
+def is_challenge(text: str) -> bool:
+    """Return True for a known access-challenge or CAPTCHA response body."""
+    return bool(_CHALLENGE.search(text))
+
+
+def is_challenge_url(url: str) -> bool:
+    """Detect common WAF challenge addresses without trying to solve them."""
+    parts = urlsplit(url)
+    path, query = parts.path.casefold(), parts.query.casefold()
+    return "__challenge_" in path or "challenge.js" in path or "chal_t=" in query
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Transport result with an optional effective URL after browser redirects."""
+    text: str
+    url: str | None = None
+
+
+Fetch = Callable[[str], str | bytes | FetchResult]
 
 
 class FetchError(ValueError):
@@ -179,16 +201,23 @@ class PublicHTTP:
         self.robots: dict[str, _Robots | None] = {}
         self.opener = build_opener(_NoRedirect()) if fetch is None else None
 
-    def _transport(self, url: str, limit: int) -> str:
+    def _transport(self, url: str, limit: int) -> tuple[str, str | None]:
         if self.fetch is not None:
-            text = self.fetch(url)
-            if isinstance(text, bytes):
-                if len(text) > limit:
-                    raise FetchError("response too large")
-                return text.decode("utf-8", "replace")
+            result = self.fetch(url)
+            effective: str | None = None
+            if isinstance(result, FetchResult):
+                text, effective = result.text, result.url
+                if effective is not None and not isinstance(effective, str):
+                    raise FetchError("invalid effective URL")
+            elif isinstance(result, bytes):
+                text = result.decode("utf-8", "replace")
+            elif isinstance(result, str):
+                text = result
+            else:
+                raise FetchError("invalid fetch result")
             if not isinstance(text, str) or len(text.encode("utf-8")) > limit:
                 raise FetchError("invalid or oversized response")
-            return text
+            return text, effective
         request = Request(url, headers={"User-Agent": self.config.user_agent, "Accept-Encoding": "identity"})
         with self.opener.open(request, timeout=self.config.timeout_seconds) as response:
             data = response.read(limit + 1)
@@ -196,11 +225,11 @@ class PublicHTTP:
                 raise FetchError("response too large")
             charset = "utf-8" if limit == 512_000 else response.headers.get_content_charset("utf-8")
             try:
-                return data.decode(charset, "replace")
+                return data.decode(charset, "replace"), None
             except LookupError as exc:
                 raise FetchError("unknown response encoding") from exc
 
-    def _request(self, url: str, *, interval: float, limit: int) -> tuple[str | None, str | None]:
+    def _request(self, url: str, *, interval: float, limit: int) -> tuple[str | None, str | None, str | None]:
         for attempt in range(self.config.retry_attempts + 1):
             if self.blocked:
                 raise FetchError("public access denied; further requests stopped")
@@ -215,17 +244,20 @@ class PublicHTTP:
             self.fetched_urls.append(url)
             self.wait_until = time.monotonic() + interval
             try:
-                text = self._transport(url, limit)
-                if _CHALLENGE.search(text):
+                text, effective = self._transport(url, limit)
+                if is_challenge(text):
                     self.blocked = True
                     raise FetchError("access challenge; further requests stopped")
-                return text, None
+                if effective and is_challenge_url(effective):
+                    self.blocked = True
+                    raise FetchError("access challenge; further requests stopped")
+                return text, None, effective
             except HTTPError as exc:
                 code, headers = exc.code, exc.headers or {}
                 exc.close()
                 location = headers.get("Location")
                 if code in _REDIRECTS and location:
-                    return None, location
+                    return None, location, None
                 if code in _ACCESS_DENIED:
                     self.blocked = True
                 if code in _TRANSIENT:
@@ -234,6 +266,10 @@ class PublicHTTP:
                     if code == 429:
                         self.blocked = True
                     raise FetchError(f"HTTP {code}") from exc
+            except FetchError as exc:
+                if "access challenge" in str(exc).lower() or "outside allowed" in str(exc).lower():
+                    self.blocked = True
+                raise
             except (OSError, HTTPException) as exc:
                 if attempt == self.config.retry_attempts:
                     raise FetchError(f"network request failed: {exc}") from exc
@@ -248,7 +284,7 @@ class PublicHTTP:
             robots_url = f"https://{host}/robots.txt"
             try:
                 for _ in range(5):
-                    text, location = self._request(robots_url, interval=self.config.request_delay_seconds, limit=512_000)
+                    text, location, _ = self._request(robots_url, interval=self.config.request_delay_seconds, limit=512_000)
                     if location is None:
                         rules = _Robots(text, self.config.user_agent)
                         # Crawl-delay also applies between the robots fetch and the first page.
@@ -272,15 +308,24 @@ class PublicHTTP:
         """Return HTML and its effective URL, checking every redirect hop."""
         url = booking_url(url)
         for _ in range(5):
-            if urlsplit(url).path.rstrip("/").casefold() in {"/login", "/signin", "/sign-in", "/account/sign-in"}:
+            if urlsplit(url).path.rstrip("/").casefold() in _LOGIN_PATHS:
                 self.blocked = True
                 raise FetchError("sign-in required; public requests stopped")
             rules = self._rules(url)
             if rules and not rules.permits(url):
                 raise FetchError("URL disallowed by robots.txt")
             delay = max(self.config.request_delay_seconds, rules.delay if rules else 0)
-            text, location = self._request(url, interval=delay, limit=4_000_000)
+            text, location, effective = self._request(url, interval=delay, limit=4_000_000)
             if location is None:
-                return text, url
+                if effective is not None:
+                    try:
+                        effective = booking_url(effective)
+                    except FetchError as exc:
+                        self.blocked = True
+                        raise FetchError("browser redirect outside allowed Booking.com hosts") from exc
+                    if urlsplit(effective).path.rstrip("/").casefold() in _LOGIN_PATHS:
+                        self.blocked = True
+                        raise FetchError("sign-in required; public requests stopped")
+                return text, effective or url
             url = booking_url(urljoin(url, location))
         raise FetchError("too many redirects")

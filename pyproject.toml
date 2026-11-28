@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "innpred"
+version = "0.1.0"
+description = "Comparable-property price trace baseline"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "innpred contributors"}]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+innpred = "innpred.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["innpred*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

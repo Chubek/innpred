@@ -1,0 +1,27 @@
+[source]
+url = "https://www.booking.com/hotel/example/example.html"
+radius_km = 5
+max_pages = 10
+request_delay_seconds = 2
+timeout_seconds = 15
+user_agent = "innpred/0.1 (contact: you@example.com)"
+
+[forecast]
+guests = 2
+nights = 7
+
+[schedule]
+interval_seconds = 3600
+
+[paths]
+occupancy_file = "occupancy.json"
+# Uncomment to run your trusted Python logistics script instead of reading occupancy_file:
+# logistics_script = "../profiles/logistics_example.py"
+output_file = "forecast.json"
+blotter_dir = "/dev/shm/innpred"
+
+[triggers]
+# Absolute occupancy count delta since previous poll; 0 disables that trigger.
+reservations = 1
+occupied_rooms = 1
+empty_rooms = 1

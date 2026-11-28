@@ -1,72 +1,234 @@
-"""TOML profile loading and basic validation."""
+"""Load and validate a TOML operating profile."""
 from __future__ import annotations
 
-import os
+import math
+import re
 import tomllib
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from urllib.parse import urlparse
+from string import Formatter
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
 class Config:
     profile: Path
     url: str
+    provider: str
+    provider_file: Path | None
+    provider_script: Path | None
+    search_url_template: str | None
+    search_pages: int
+    property_type: str
+    latitude: float | None
+    longitude: float | None
     guests: int
+    guest_counts: tuple[int, ...]
     nights: int
+    start_date: date | None
     interval_seconds: int
+    poll_seconds: int
     occupancy_file: Path
     logistics_script: Path | None
     output_file: Path
+    audit_file: Path
+    model_file: Path
+    history_file: Path | None
     blotter_dir: Path
     radius_km: float
     max_pages: int
+    max_requests: int
     request_delay_seconds: float
     timeout_seconds: float
+    retry_attempts: int
     user_agent: str
+    respect_robots: bool
+    currency: str | None
+    max_guests: int
     empty_rooms_trigger: int
     occupied_rooms_trigger: int
     reservations_trigger: int
     once: bool = False
+    l2: float = 1.0
+    min_training_rows: int = 8
+
+
+def _text(value: object, key: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise ValueError(f"{key} must be a nonempty string")
+    return value.strip()
+
+
+def _integer(value: object, key: str, minimum: int = 1) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
+def _number(value: object, key: str, minimum: float, *, inclusive: bool = True) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{key} must be a finite number")
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{key} must be a finite number") from exc
+    if not math.isfinite(result) or result < minimum or (not inclusive and result == minimum):
+        relation = ">=" if inclusive else ">"
+        raise ValueError(f"{key} must be a finite number {relation} {minimum}")
+    return result
+
+
+def _booking_url(value: str, key: str) -> None:
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname in {"booking.com", "www.booking.com"}
+                and parsed.port in (None, 443) and parsed.username is None and parsed.password is None
+                and not any(char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in value)):
+            return
+    except ValueError:
+        pass
+    raise ValueError(f"{key} must be an HTTPS booking.com URL without credentials")
+
+
+def _search_template(value: str, pages: int) -> None:
+    example = {"checkin": "2026-01-01", "checkout": "2026-01-02", "guests": 2, "page": 1, "offset": 0}
+    fields = set()
+    try:
+        for _, field, spec, conversion in Formatter().parse(value):
+            if field is not None:
+                if field not in example or spec or conversion:
+                    raise ValueError("unsupported template field")
+                fields.add(field)
+        rendered = value.format(**example)
+    except ValueError as exc:
+        raise ValueError("source.search_url_template accepts only {checkin}, {checkout}, {guests}, {page}, {offset}") from exc
+    if not {"checkin", "checkout", "guests"} <= fields:
+        raise ValueError("source.search_url_template requires {checkin}, {checkout}, and {guests}")
+    if pages > 1 and fields.isdisjoint({"page", "offset"}):
+        raise ValueError("search pagination requires {page} or {offset}")
+    _booking_url(rendered, "source.search_url_template")
 
 
 def load(path: str | Path, *, once: bool = False) -> Config:
+    """Read a profile; resolve its filesystem paths relative to the TOML file."""
     profile = Path(path).expanduser().resolve()
-    with profile.open("rb") as f:
-        data = tomllib.load(f)
-    source = data.get("source", {})
-    forecast = data.get("forecast", {})
-    schedule = data.get("schedule", {})
-    paths = data.get("paths", {})
-    triggers = data.get("triggers", {})
-    def relative(value: str) -> Path:
-        p = Path(value).expanduser()
-        return (p if p.is_absolute() else profile.parent / p).resolve()
+    with profile.open("rb") as stream:
+        data = tomllib.load(stream)
 
-    url = source["url"]
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in ("booking.com", "www.booking.com"):
-        raise ValueError("source.url must be an HTTPS booking.com URL")
-    guests = int(forecast.get("guests", 2))
-    nights = int(forecast.get("nights", 7))
-    interval = int(schedule.get("interval_seconds", 3600))
-    max_pages = int(source.get("max_pages", 10))
-    radius = float(source.get("radius_km", 5))
-    delay = float(source.get("request_delay_seconds", 2))
-    timeout = float(source.get("timeout_seconds", 15))
-    if guests < 1 or nights < 1 or interval < 1 or max_pages < 1 or radius <= 0 or delay < 0 or timeout <= 0:
-        raise ValueError("guests, nights, interval, max_pages, radius and timeout must be positive")
+    def table(name: str) -> dict:
+        result = data.get(name, {})
+        if not isinstance(result, dict):
+            raise ValueError(f"{name} must be a TOML table")
+        return result
+
+    source, forecast, schedule, paths, triggers, model = map(
+        table, ("source", "forecast", "schedule", "paths", "triggers", "model")
+    )
+
+    def relative(value: object, key: str) -> Path:
+        return (profile.parent / Path(_text(value, key)).expanduser()).resolve()
+
+    def optional_path(value: object, key: str) -> Path | None:
+        return None if value in (None, "") else relative(value, key)
+
+    provider = _text(source.get("provider", "booking_page"), "source.provider")
+    if provider not in {"booking_page", "file", "script"}:
+        raise ValueError("source.provider must be booking_page, file, or script")
+    url = _text(source.get("url", ""), "source.url", allow_empty=provider != "booking_page")
+    if provider == "booking_page":
+        _booking_url(url, "source.url")
+    provider_file = optional_path(source.get("provider_file", paths.get("provider_file")), "source.provider_file")
+    provider_script = optional_path(source.get("provider_script", paths.get("provider_script")), "source.provider_script")
+    if provider in {"file", "script"}:
+        key = f"source.provider_{provider}"
+        feed_path = provider_file if provider == "file" else provider_script
+        if feed_path is None:
+            raise ValueError(f"{key} is required for the {provider} provider")
+        if not feed_path.is_file():
+            raise ValueError(f"{key} must point to an existing regular file: {feed_path}")
+    search_pages = _integer(source.get("search_pages", 1), "source.search_pages")
+    max_pages = _integer(source.get("max_pages", 10), "source.max_pages")
+    max_requests = _integer(source.get("max_requests", 100), "source.max_requests")
+    if search_pages > max_pages:
+        raise ValueError("source.search_pages must not exceed source.max_pages")
+    search_url_template = source.get("search_url_template")
+    if provider == "booking_page" and search_url_template is None:
+        raise ValueError("source.search_url_template is required for the booking_page provider")
+    if search_url_template is not None:
+        search_url_template = _text(search_url_template, "source.search_url_template")
+        _search_template(search_url_template, search_pages)
+
+    latitude = source.get("latitude")
+    longitude = source.get("longitude")
+    if (latitude is None) != (longitude is None):
+        raise ValueError("source.latitude and source.longitude must be provided together")
+    if latitude is not None:
+        latitude = _number(latitude, "source.latitude", -90)
+        longitude = _number(longitude, "source.longitude", -180)
+        if latitude > 90 or longitude > 180:
+            raise ValueError("source.latitude and source.longitude must be within geographic bounds")
+
+    guests = _integer(forecast.get("guests", 2), "forecast.guests")
+    nights = _integer(forecast.get("nights", 7), "forecast.nights")
+    start = forecast.get("start_date")
+    if start is not None and type(start) is not date:
+        try:
+            if not isinstance(start, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", start):
+                raise ValueError
+            start = date.fromisoformat(start)
+        except ValueError as exc:
+            raise ValueError("forecast.start_date must be a YYYY-MM-DD date") from exc
+    if nights > (date.max - (start or date.today())).days:
+        raise ValueError("forecast horizon and final checkout must fit in the date range")
+    counts = forecast.get("guest_counts")
+    if counts is None:
+        guest_counts = (guests,) * nights
+    elif not isinstance(counts, list) or len(counts) != nights:
+        raise ValueError("forecast.guest_counts must contain exactly forecast.nights entries")
+    else:
+        guest_counts = tuple(_integer(count, "forecast.guest_counts") for count in counts)
+    max_guests = _integer(source.get("max_guests", forecast.get("max_guests", 30)), "source.max_guests")
+    if guests > max_guests or max(guest_counts) > max_guests:
+        raise ValueError("forecast.guests and forecast.guest_counts must not exceed source.max_guests")
+
+    currency = source.get("currency", forecast.get("currency"))
+    if currency is not None:
+        currency = _text(currency, "source.currency").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError("source.currency must be a three-letter currency code")
+    user_agent = _text(source.get("user_agent", "innpred/0.2 (contact: operator@example.com)"), "source.user_agent")
+    if any(ord(char) < 32 or ord(char) >= 127 for char in user_agent):
+        raise ValueError("source.user_agent must be printable ASCII")
+    respect_robots = source.get("respect_robots", True)
+    if not isinstance(respect_robots, bool):
+        raise ValueError("source.respect_robots must be a boolean")
+    if provider == "booking_page" and max_requests < search_pages + 1 + int(respect_robots):
+        raise ValueError("source.max_requests must allow the subject page, search pages, and initial robots check when enabled")
+
     return Config(
-        profile=profile, url=url, guests=guests, nights=nights,
-        interval_seconds=interval,
-        occupancy_file=relative(paths.get("occupancy_file", "occupancy.json")),
-        logistics_script=relative(paths["logistics_script"]) if paths.get("logistics_script") else None,
-        output_file=relative(paths.get("output_file", "forecast.json")),
-        blotter_dir=relative(paths.get("blotter_dir", "/dev/shm/innpred")),
-        radius_km=radius, max_pages=max_pages, request_delay_seconds=delay,
-        timeout_seconds=timeout,
-        user_agent=source.get("user_agent", "innpred/0.1 (contact: operator@example.com)"),
-        empty_rooms_trigger=int(triggers.get("empty_rooms", 1)),
-        occupied_rooms_trigger=int(triggers.get("occupied_rooms", 1)),
-        reservations_trigger=int(triggers.get("reservations", 1)), once=once,
+        profile=profile, url=url, provider=provider, provider_file=provider_file, provider_script=provider_script,
+        search_url_template=search_url_template, search_pages=search_pages,
+        property_type=_text(source.get("property_type", ""), "source.property_type", allow_empty=True),
+        latitude=latitude, longitude=longitude, guests=guests, guest_counts=guest_counts, nights=nights,
+        start_date=start, interval_seconds=_integer(schedule.get("interval_seconds", 3600), "schedule.interval_seconds"),
+        poll_seconds=_integer(schedule.get("poll_seconds", 5), "schedule.poll_seconds"),
+        occupancy_file=relative(paths.get("occupancy_file", "occupancy.json"), "paths.occupancy_file"),
+        logistics_script=optional_path(paths.get("logistics_script"), "paths.logistics_script"),
+        output_file=relative(paths.get("output_file", "forecast.json"), "paths.output_file"),
+        audit_file=relative(paths.get("audit_file", "audit.json"), "paths.audit_file"),
+        model_file=relative(model.get("model_file", paths.get("model_file", "model.json")), "paths.model_file"),
+        history_file=optional_path(model.get("history_file", paths.get("history_file")), "model.history_file"),
+        blotter_dir=relative(paths.get("blotter_dir", "/dev/shm/innpred"), "paths.blotter_dir"),
+        radius_km=_number(source.get("radius_km", 5), "source.radius_km", 0, inclusive=False),
+        max_pages=max_pages, max_requests=max_requests,
+        request_delay_seconds=_number(source.get("request_delay_seconds", 2), "source.request_delay_seconds", 0),
+        timeout_seconds=_number(source.get("timeout_seconds", 15), "source.timeout_seconds", 0, inclusive=False),
+        retry_attempts=_integer(source.get("retry_attempts", 2), "source.retry_attempts", 0),
+        user_agent=user_agent, respect_robots=respect_robots, currency=currency, max_guests=max_guests,
+        empty_rooms_trigger=_integer(triggers.get("empty_rooms", 1), "triggers.empty_rooms", 0),
+        occupied_rooms_trigger=_integer(triggers.get("occupied_rooms", 1), "triggers.occupied_rooms", 0),
+        reservations_trigger=_integer(triggers.get("reservations", 1), "triggers.reservations", 0), once=once,
+        l2=_number(model.get("l2", 1.0), "model.l2", 0),
+        min_training_rows=_integer(model.get("min_training_rows", 8), "model.min_training_rows"),
     )

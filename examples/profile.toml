@@ -1,27 +1,47 @@
+# Live template only. Replace the property, destination and contact placeholders
+# and confirm authorization before running. Prefer an authorized JSON feed.
 [source]
-url = "https://www.booking.com/hotel/example/example.html"
-radius_km = 5
+provider = "booking_page"
+url = "https://www.booking.com/hotel/example/replace-this-property.html"
+# Use an allowed, public search URL. This template paginates by offset;
+# {page} is also available for search URLs that use page numbers.
+search_url_template = "https://www.booking.com/searchresults.html?ss=REPLACE_DESTINATION&checkin={checkin}&checkout={checkout}&group_adults={guests}&no_rooms=1&group_children=0&offset={offset}"
+search_pages = 2
+property_type = "Hotel"
+radius_km = 5.0
 max_pages = 10
-request_delay_seconds = 2
-timeout_seconds = 15
-user_agent = "innpred/0.1 (contact: you@example.com)"
+max_requests = 30
+request_delay_seconds = 3.0
+retry_attempts = 2
+timeout_seconds = 15.0
+respect_robots = true
+user_agent = "InnPRED (operator contact: pricing@example.invalid)"
+currency = "USD"
 
 [forecast]
 guests = 2
 nights = 7
+# guest_counts = [2, 2, 3, 3, 2, 2, 2]  # Optional; one entry per night.
 
 [schedule]
 interval_seconds = 3600
+poll_seconds = 5
 
 [paths]
 occupancy_file = "occupancy.json"
-# Uncomment to run your trusted Python logistics script instead of reading occupancy_file:
-# logistics_script = "../profiles/logistics_example.py"
-output_file = "forecast.json"
+# logistics_script = "../profiles/logistics_example.py"  # Trusted code only.
+output_file = "forecast-live.json"
+audit_file = "audit-live.json"
+model_file = "model-live.json"
 blotter_dir = "/dev/shm/innpred"
 
+[model]
+# history_file = "authorized-history.json"
+l2 = 1.0
+min_training_rows = 8
+
 [triggers]
-# Absolute occupancy count delta since previous poll; 0 disables that trigger.
+# Absolute change (increase or decrease); zero disables the field.
 reservations = 1
 occupied_rooms = 1
 empty_rooms = 1

@@ -1,0 +1,36 @@
+# Fictional feed; fixed dates and guest counts intentionally match market.json.
+[source]
+provider = "file"
+provider_file = "market.json"
+property_type = "Hotel"
+latitude = 40.7300
+longitude = -73.9900
+radius_km = 5.0
+currency = "USD"
+
+[forecast]
+guests = 2
+guest_counts = [1, 2, 3, 2]
+nights = 4
+start_date = 2030-06-14
+
+[schedule]
+interval_seconds = 3600
+poll_seconds = 5
+
+[paths]
+occupancy_file = "occupancy.json"
+output_file = "forecast.json"
+audit_file = "audit.json"
+model_file = "model.json"
+blotter_dir = "/dev/shm/innpred-offline"
+
+[model]
+history_file = "history.json"
+l2 = 1.0
+min_training_rows = 8
+
+[triggers]
+reservations = 1
+occupied_rooms = 1
+empty_rooms = 1

@@ -1,8 +1,15 @@
-"""Trusted profile hook. Replace with your reservation-system integration.
+"""Trusted local hook: relay occupancy.json from the profile directory."""
 
-Print one JSON object to stdout; no logging to stdout. Run in the profile directory.
-"""
 import json
 from pathlib import Path
 
-print(json.dumps(json.loads(Path("occupancy.json").read_text(encoding="utf-8"))))
+
+def main() -> None:
+    """Print one JSON occupancy object, with no logging on stdout."""
+    with Path("occupancy.json").open(encoding="utf-8") as source:
+        counts = json.load(source)
+    print(json.dumps(counts))
+
+
+if __name__ == "__main__":
+    main()

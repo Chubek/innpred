@@ -1,17 +1,38 @@
+"""Command-line entry point for the InnPRED supervisor."""
+from __future__ import annotations
+
 import argparse
+import os
+from collections.abc import Sequence
+from pathlib import Path
+
 from .config import load
-from .runtime import run
+from .util import load_dotenv
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Hourly comparable-property baseline price trace")
-    parser.add_argument("--profile", required=True, help="TOML profile path")
-    parser.add_argument("--once", action="store_true", help="one scrape/prediction cycle (cron mode)")
-    args = parser.parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    """Load operator configuration, then run the service or a single cycle."""
+    parser = argparse.ArgumentParser(description="Comparable-property nightly price forecasts")
     try:
-        return run(load(args.profile, once=args.once))
-    except (OSError, ValueError, KeyError) as exc:
+        load_dotenv(Path(".env"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
         parser.exit(2, f"innpred: {exc}\n")
+    parser.add_argument("--profile", default=os.environ.get("INNPRED_PROFILE"),
+                        help="TOML profile path (defaults to INNPRED_PROFILE)")
+    parser.add_argument("--once", action="store_true", help="run one audited cycle and exit")
+    args = parser.parse_args(argv)
+    if not args.profile:
+        parser.error("--profile is required when INNPRED_PROFILE is not set")
+    try:
+        config = load(args.profile, once=args.once)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.exit(2, f"innpred: {exc}\n")
+
+    from .runtime import run
+
+    return run(config)
 
 
 if __name__ == "__main__":

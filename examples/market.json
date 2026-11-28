@@ -1,0 +1,55 @@
+{
+  "source": {
+    "name": "Fictional neighborhood feed",
+    "property_id": "demo-own-hotel",
+    "property_type": "Hotel",
+    "latitude": 40.7300,
+    "longitude": -73.9900
+  },
+  "coverage": {
+    "complete": false,
+    "note": "Fictional sample only: three hotels and four nights, not a market census."
+  },
+  "properties": [
+    {
+      "property_id": "demo-maple",
+      "name": "Maple Hotel (fictional)",
+      "url": "https://example.invalid/maple",
+      "property_type": "Hotel",
+      "latitude": 40.7343,
+      "longitude": -73.9920,
+      "max_guests": 4,
+      "room_type": "Standard"
+    },
+    {
+      "property_id": "demo-linden",
+      "name": "Linden Hotel (fictional)",
+      "url": "https://example.invalid/linden",
+      "property_type": "Hotel",
+      "latitude": 40.7235,
+      "longitude": -73.9870,
+      "max_guests": 3,
+      "room_type": "Standard"
+    },
+    {
+      "property_id": "demo-elm",
+      "name": "Elm Hotel (fictional)",
+      "url": "https://example.invalid/elm",
+      "property_type": "Hotel",
+      "latitude": 40.7390,
+      "longitude": -73.9820,
+      "max_guests": 2,
+      "room_type": "Standard"
+    }
+  ],
+  "quotes": [
+    {"property_id": "demo-maple", "date": "2030-06-14", "checkin": "2030-06-14", "checkout": "2030-06-15", "guests": 1, "currency": "USD", "price": 145.0, "available": true, "max_guests": 4, "room_type": "Standard", "url": "https://example.invalid/maple", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-elm", "date": "2030-06-14", "checkin": "2030-06-14", "checkout": "2030-06-15", "guests": 1, "currency": "USD", "price": 155.0, "available": true, "max_guests": 2, "room_type": "Standard", "url": "https://example.invalid/elm", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-maple", "date": "2030-06-15", "checkin": "2030-06-15", "checkout": "2030-06-16", "guests": 2, "currency": "USD", "price": 178.0, "available": true, "max_guests": 4, "room_type": "Standard", "url": "https://example.invalid/maple", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-linden", "date": "2030-06-15", "checkin": "2030-06-15", "checkout": "2030-06-16", "guests": 2, "currency": "USD", "price": 185.0, "available": true, "max_guests": 3, "room_type": "Standard", "url": "https://example.invalid/linden", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-maple", "date": "2030-06-16", "checkin": "2030-06-16", "checkout": "2030-06-17", "guests": 3, "currency": "USD", "price": 192.0, "available": true, "max_guests": 4, "room_type": "Standard", "url": "https://example.invalid/maple", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-linden", "date": "2030-06-16", "checkin": "2030-06-16", "checkout": "2030-06-17", "guests": 3, "currency": "USD", "price": 198.0, "available": true, "max_guests": 3, "room_type": "Standard", "url": "https://example.invalid/linden", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-elm", "date": "2030-06-17", "checkin": "2030-06-17", "checkout": "2030-06-18", "guests": 2, "currency": "USD", "price": 146.0, "available": true, "max_guests": 2, "room_type": "Standard", "url": "https://example.invalid/elm", "retrieved_at": "2030-06-01T09:00:00Z"},
+    {"property_id": "demo-linden", "date": "2030-06-17", "checkin": "2030-06-17", "checkout": "2030-06-18", "guests": 2, "currency": "USD", "price": 151.0, "available": true, "max_guests": 3, "room_type": "Standard", "url": "https://example.invalid/linden", "retrieved_at": "2030-06-01T09:00:00Z"}
+  ]
+}

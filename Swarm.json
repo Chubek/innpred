@@ -36,5 +36,6 @@
     "childExtensions": [
         "/home/chubak-edsac/.pi/agent/npm/node_modules/pi-proxy-router/index.ts"
     ],
-    "maxOutputBytes": 67108864
+    "maxOutputBytes": 67108864,
+    "plannerRetries": 4
 }

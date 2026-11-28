@@ -1,0 +1,71 @@
+# InnPRED MCP and remote control
+
+The add-on runs with Python 3.11+ and the standard library on Linux. Each instance manages one operator-selected TOML profile. Start with stdio from the repository root:
+
+```sh
+python3 -m addons.mcp.server --stdio --profile examples/profile-offline.toml
+```
+
+For an MCP client, set its command to python3, its working directory to the repository root, and its arguments to the arguments above. Remote clients use Streamable HTTP at the configured endpoint, MCP protocol version 2025-06-18, with POST JSON responses. Session IDs are unnecessary. GET streaming and browser-origin requests are disabled. With bearer authentication, configure the client's Authorization header as Bearer followed by the MCP secret.
+
+## Install
+
+```sh
+./bin/deploy-mcp.sh --config InnPREDMCP.json --dry-run
+./bin/deploy-mcp.sh --config InnPREDMCP.json --override postpone-init=false
+```
+
+For an existing remote Linux account with a verified SSH known-hosts entry, working user systemd manager and Python on PATH:
+
+```sh
+./bin/deploy-mcp.sh --type ssh --address host.example --user timerlate \
+  --host-kind ssh --host-key ~/.ssh/id_ed25519 --ssh-port 22 \
+  --daemonize true --init-sys systemd --postpone-init false \
+  --endpoint mcp --mcp-port 8888 --mcp-auth none \
+  --reverse-proxy cloudflared --proxy-target control \
+  --control-port 8833 --control-auth password --control-endpoint /mcp/cmd \
+  --control-script addons/mcp/control/basic.sh --kronize-scraper true --scrape-delay 1h
+```
+
+The sample IP in the request is outside the IPv4 range. Supply your host's actual name or address. The host-key option selects the SSH **client identity** for ssh -i. A .pub identity requires the matching private key in the agent. Server identity is checked against known_hosts. Deployment bundles only the add-on, core Python modules, the selected control client script and offline example inputs. Set --profile to an absolute path already provisioned on the destination for your actual property, including its trusted scripts and data. Install Playwright separately there if your profile selects the optional browser.
+
+Both deploy.sh in this directory and bin/deploy-mcp.sh accept the same flags. Run --help to list options. JSON keys accept hyphens or underscores. Precedence is defaults, JSON file, ordinary flags, then repeatable --override key=value. --dry-run prints resolved configuration without contacting the host. --type docker --address CONTAINER installs with docker exec. Use --init-sys none --daemonize false to run in the foreground. --postpone-init true installs files and, for systemd, writes units without starting them. To activate the selected services later, repeat deployment with --postpone-init false.
+
+The destination account owns ~/.local/share/innpred-mcp with releases, a current symlink, persistent example data and mode-600 credentials.env. Credentials persist across redeployments. User services are innpred-mcp.service, optional innpred-scrape.timer, and optional innpred-tunnel.service. To inspect startup or find the Cloudflare quick tunnel URL, use journalctl --user -u innpred-tunnel.service or -u innpred-mcp.service. Install cloudflared on the destination before enabling the tunnel. User services that must survive logout need a persistent user manager. Use one scheduler per profile. The timer starts audited cycles at the chosen delay and InnPRED applies its own live refresh gate.
+
+## Control
+
+On the destination host:
+
+```sh
+cd ~/.local/share/innpred-mcp
+set -a
+. ./credentials.env
+. ./current/control.env
+set +a
+./current/control.sh '{"command":"help"}'
+curl --fail-with-body -u "innpred:$INNPRED_CONTROL_SECRET" \
+  -H 'Content-Type: application/json' \
+  -d '{"command":"diagnostics_read","arguments":{"kind":"audit","limit":5}}' \
+  "$INNPRED_CONTROL_URL"
+```
+
+Use the authenticated HTTPS tunnel URL plus the configured path when calling from outside the host. The two listeners have independent ports, addresses and credentials. Defaults bind both to 127.0.0.1. Auth none requires loopback and a loopback Host header. Cloudflared publishes one authenticated listener. With --proxy-target auto it selects MCP when authenticated and control otherwise. For a private connection, SSH port forwarding also works. When binding an authenticated listener to a network interface directly, terminate TLS upstream before sending credentials over an untrusted network.
+
+For interactive Telnet control, enable --telnet-control true --telnet-port 8834, connect to 127.0.0.1:8834, enter the control secret when prompted, and send the same JSON commands one per line. For remote use, forward that loopback port over SSH. Telnet provides control of the running service. Installation uses SSH, local execution or Docker.
+
+## Operations
+
+MCP tools/list and the HTTP help command return the names, descriptions and argument schemas. Both interfaces operate on the same managed supervisor.
+
+| Task | Tools |
+| --- | --- |
+| Inspect or update source, browser, budgets, dates, thresholds, schedule, model settings | profile_read, profile_update |
+| Supply occupancy, history or market feed | input_read, input_write |
+| Start an audited cycle or continuous scheduler, inspect it, stop it | cycle_start, service_start, service_status, service_stop |
+| Inspect source capabilities, parse HTML, run individual acquisition stages | market_provider, page_parse, market_discover, market_collect, market_normalize |
+| Inspect archived market snapshots and coverage | market_cycles, market_snapshot |
+| Evaluate history or try occupancy and model changes on an archived market | history_backtest, model_fit, forecast_preview |
+| Inspect forecasts, models, audit or ring events | diagnostics_read |
+
+For example, send `{"command":"profile_update","arguments":{"changes":{"forecast":{"nights":2,"guest_counts":[2,3]},"model":{"l2":0.5}}}}`. Updates validate with the core profile loader before atomic replacement and rewrite TOML formatting. Filesystem paths, provider selection, credentials and executable hooks are operator settings provisioned on the host. The control script is a deployment-selected **client** used by the timer. HTTP requests can invoke only catalogued operations. Run one server process for each profile. Job handles and manual-stage inputs are local to that process. Manual collection consumes the existing live request and refresh budgets. Manual normalization and forecast previews do not publish. Use cycle_start for a published, audited forecast, poll service_status, then inspect audit and forecast by cycle ID.

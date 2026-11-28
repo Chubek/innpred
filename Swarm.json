@@ -35,5 +35,6 @@
     "reviewModel": "nous/deepseek/deepseek-v4.1-flash-1017",
     "childExtensions": [
         "/home/chubak-edsac/.pi/agent/npm/node_modules/pi-proxy-router/index.ts"
-    ]
+    ],
+    "maxOutputBytes": 67108864
 }

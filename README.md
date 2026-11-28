@@ -12,6 +12,8 @@ python3 -m innpred --profile examples/profile-offline.toml --once
 
 The file provider uses fictional sample data and makes no network requests. The profile pins the start date and guest counts to match `examples/market.json`. Its missing quote timestamps are stamped at ingestion for demonstration; they do not represent real observations and must not be used as historical market evidence. Look for `examples/forecast.json`, `examples/model.json`, `examples/audit.json`, and `examples/market-cache.sqlite3`. For a different horizon, update the profile **and** the matching quote dates and party sizes in the feed. Omit the fixed start date in production to roll the horizon forward.
 
+Run `python3 -m innpred --profile examples/profile-offline.toml --backtest` to compare ridge predictions with the market median on successive historical decision dates. For a property assessment, point the profile at its own dated history. The example uses fictional rates.
+
 ## Configure your property
 
 - Start with the offline profile for an authorized JSON feed. A trusted Python provider script can also supply the same JSON contract.
@@ -21,3 +23,7 @@ The file provider uses fictional sample data and makes no network requests. The 
 Run without `--once` for continuous scheduling and occupancy polling. Use `INNPRED_PROFILE` instead of `--profile` if desired. Live Booking.com profiles enforce a configurable re-scrape interval with a 30-minute minimum across daemon, cron, and occupancy-triggered cycles. See [operations](docs/operations.md) for TOML settings, dotenv, daemon, cron, and the optional browser transport; [design](docs/design.md) for the feed and history formats; and [limitations](docs/limitations.md) before acting on a forecast.
 
 See the [extraction compatibility matrix](docs/extraction-compatibility.md) and [engineering report](docs/scraping-engineering-report.md) for evidence, acceptance results, and unresolved limitations. The [runtime](docs/architecture.md) is eight worker processes, a plain multiprocessing broker, and a supervisor. Messages are point-to-point through the broker; events are recorded in an mmap ring blotter under `/dev/shm`. The default Python runtime uses only the standard library; the optional browser transport requires Playwright as an extra. There is no AI, Pi, or jury runtime dependency. Jury is used only for development orchestration and review. An optional [standalone C ABI](docs/c-api.md) provides numeric routines via `ctypes` without depending on Python headers.
+
+## Remote control
+
+The optional [MCP and curl server](addons/mcp/README.md) exposes profile settings, acquisition stages, forecasts and supervisor controls. Preview installation with `./bin/deploy-mcp.sh --config InnPREDMCP.json --dry-run`.

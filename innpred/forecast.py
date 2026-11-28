@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from sys import float_info
 
 from .config import Config
@@ -60,14 +60,13 @@ def _decision_day(row: dict) -> tuple[date | None, str | None]:
             continue
         if isinstance(value, str):
             text = value.strip()
-            if len(text) >= 10:
-                try:
-                    day = date.fromisoformat(text[:10])
-                except ValueError:
-                    pass
-                else:
-                    if len(text) == 10 or text[10] in "Tt ":
-                        return day, None
+            try:
+                if len(text) == 10:
+                    return date.fromisoformat(text), None
+                if len(text) > 10 and text[10] in "Tt ":
+                    return datetime.fromisoformat(text).date(), None
+            except ValueError:
+                pass
         return None, "invalid_decision_date"
     return None, "no_decision_date"
 
@@ -280,12 +279,16 @@ def _history_samples(
             exclude("missing_actual_price")
             continue
         row_currency = row.get("currency") or archival_market.get("currency") or default_currency
-        if currency and row_currency and row_currency != currency:
+        if not row_currency:
+            exclude("missing_currency")
+            continue
+        if ((currency and row_currency != currency)
+                or (archival_market.get("currency") and archival_market["currency"] != row_currency)):
             exclude("currency_mismatch")
             continue
         raw_date = row.get("date", archival_market.get("date"))
         day = _day(raw_date)
-        if raw_date is not None and day is None:
+        if day is None:
             exclude("invalid_stay_date")
             continue
         if decision is not None and day is not None and decision > day:
@@ -298,7 +301,7 @@ def _history_samples(
                             "median": baseline}
             market_night.setdefault("count", row.get("comparable_count"))
             guests = row.get("guests", getattr(config, "guests", 2))
-            offset = row.get("offset", row.get("horizon_offset", 0))
+            offset = row.get("offset", row.get("horizon_offset", (day - decision).days if decision else 0))
             features = build_features(market_night, state if isinstance(state, dict) else {},
                                       guests, offset, config.radius_km)
         if not isinstance(features, (list, tuple)) or len(features) != len(FEATURE_NAMES):
@@ -384,7 +387,10 @@ def _holdout(
         split -= 1
     if split < minimum:
         return None, "shared_decision_boundary"
-    fit, held = dated[:split], dated[split:]
+    fit = [sample for sample in dated[:split] if sample.stay < boundary]
+    if len(fit) < minimum:
+        return None, "insufficient_completed_stays"
+    held = dated[split:]
     weights = fit_ridge([sample.features for sample in fit],
                         [sample.target for sample in fit], l2)
     low, high = math.log(MIN_MULTIPLIER), math.log(MAX_MULTIPLIER)
@@ -417,6 +423,7 @@ def _holdout(
         "split_field": "decision_date",
         "status": "ok",
         "training_rows": len(fit),
+        "excluded_unfinished_training_stays": split - len(fit),
         "rows": len(held),
         "start_date": boundary.isoformat(),
         "boundary_decision_date": boundary.isoformat(),
@@ -515,13 +522,16 @@ def forecast_trace(
     result = {"status": "insufficient_data", "method": model_method, "currency": currency,
               "trace": [], "model": model, "quality": {}, "caveat": CAVEAT}
     trace = []
-    last_median = None
+    last_by_guests: dict[int, float] = {}
     observed = imputed_nights = missing = 0
     validation = model.get("validation") or {}
     rmse = _nonnegative(validation.get("rmse_log_ratio"))
     validated = (validation.get("method") == "temporal_holdout"
                  and model.get("quality") == "temporally_validated")
     weights = model.get("weights", list(PRIOR_WEIGHTS))
+    if model.get("quality") == "validated_no_baseline_gain":
+        result["method"] = "market_median"
+        weights = [0.0] * len(FEATURE_NAMES)
     if len(weights) != len(FEATURE_NAMES):
         raise ValueError("model weights do not match FEATURE_NAMES")
     for offset, (day, guests) in enumerate(zip(horizon, guest_counts)):
@@ -529,6 +539,7 @@ def forecast_trace(
         tag = night.get("currency") or market.get("currency")
         quoted = _positive(night.get("median")) if currency and tag == currency and not night.get("imputed") else None
         count = int(_nonnegative(night.get("count"))) if quoted is not None else 0
+        last_median = last_by_guests.get(guests)
         imputed = quoted is None and last_median is not None
         median = last_median if imputed else quoted
         context = night if quoted is not None else {"date": day, "median": median, "count": 0}
@@ -541,7 +552,7 @@ def forecast_trace(
         elif imputed:
             imputed_nights += 1
         else:
-            last_median = quoted
+            last_by_guests[guests] = quoted
             observed += 1
         trace.append(entry)
     if observed:
@@ -583,3 +594,57 @@ def forecast_trace(
     elif missing:
         result["reason"] = "some nights have no comparable median to use or carry forward"
     return result
+
+
+def backtest(config: Config) -> dict:
+    """Compare ridge to market median over successive blocks of decision dates."""
+    if config.history_file is None or not config.currency:
+        raise ValueError("backtest requires model.history_file and source.currency")
+    with config.history_file.open(encoding="utf-8") as stream:
+        history = json.load(stream)
+    # Each validation row needs a decision date and a stay date.
+    records = history.get("rows") if isinstance(history, dict) else history
+    if not isinstance(records, list):
+        raise ValueError("history requires an array of rows")
+    samples = _history_samples(history, config.currency, config)
+    dated = [s for s in samples.samples if s.decision is not None and s.stay is not None]
+    days = sorted({s.decision for s in dated})
+    report = {"status": "unavailable", "currency": config.currency, "input_rows": len(records),
+              "dated_rows": len(dated), "folds": [], "evaluated_rows": 0}
+    # Use completed stays only, so an earlier booking decision cannot leak a
+    # later realized rate into the training set at the evaluation boundary.
+    completed = sorted(s.stay for s in dated)
+    if len(completed) < config.min_training_rows:
+        report["reason"] = "insufficient_dated_history"
+        return report
+    first = completed[config.min_training_rows - 1]
+    remaining = [day for day in days if day > first]
+    if not remaining:
+        report["reason"] = "no_decisions_after_training_stays"
+        return report
+    errors = []
+    baseline = []
+    nfolds = min(5, len(remaining))
+    for i in range(nfolds):
+        block = remaining[i * len(remaining) // nfolds:(i + 1) * len(remaining) // nfolds]
+        train = [s for s in dated if s.stay < block[0]]
+        held = [s for s in dated if block[0] <= s.decision <= block[-1]]
+        weights = fit_ridge([s.features for s in train], [s.target for s in train], config.l2)
+        fold_errors = []
+        for sample in held:
+            score = _number(_dot(sample.features, weights))
+            bounded = min(math.log(MAX_MULTIPLIER), max(math.log(MIN_MULTIPLIER), score))
+            fold_errors.append(bounded - sample.target)
+        fold_baseline = [-s.target for s in held]
+        errors.extend(fold_errors)
+        baseline.extend(fold_baseline)
+        report["folds"].append({"first_decision": block[0].isoformat(), "last_decision": block[-1].isoformat(),
+                                "training_rows": len(train), "held_rows": len(held),
+                                "ridge_mae_log_ratio": _validation_metrics(fold_errors)[0],
+                                "median_mae_log_ratio": _validation_metrics(fold_baseline)[0]})
+    if errors:
+        mae, rmse = _validation_metrics(errors)
+        base_mae, base_rmse = _validation_metrics(baseline)
+        report.update(status="ok", evaluated_rows=len(errors), ridge_mae_log_ratio=mae,
+                      ridge_rmse_log_ratio=rmse, median_mae_log_ratio=base_mae, median_rmse_log_ratio=base_rmse)
+    return report

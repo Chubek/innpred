@@ -291,10 +291,14 @@ def _http_client(config: Config, fetch: Fetch | None, *, used: int = 0,
 
 def _match_detail(items: list[dict], url: str) -> dict | None:
     # Only use an unlabeled record on a property page if it is unambiguous.
-    target = _url_key(url)
+    target = _url_key(_property_url(url, url))
+    if not target:
+        return None
     matches = [item for item in items if property_type(item) and not item.get("_card")]
-    explicit = [item for item in matches if _url_key(_property_url(item.get("url"), url)) == target]
-    unlabeled = [item for item in matches if not item.get("url")]
+    explicit = [item for item in matches if _url_key(_property_url(item.get("url") or item.get("@id"), url)) == target]
+    unlabeled = [item for item in matches if not (item.get("url") or item.get("@id"))]
+    if len({_identifier(item) for item in explicit if _identifier(item)}) > 1:
+        return None
     return next(iter(explicit), unlabeled[0] if len(matches) == len(unlabeled) == 1 else None)
 
 
@@ -426,7 +430,15 @@ def _booking_discovery_client(config: Config, result: dict, client: PublicHTTP) 
             detail_url = variants[0][1]
             coverage["property_pages_requested"] += 1
             detail, effective = _page(client, detail_url, errors, "property_detail")
+            if _url_key(effective) != key:
+                rejected["unexpected_property_redirect"] += 1
+                continue
             raw = _match_detail(detail, effective)
+            declared_ids = {_identifier(card) for card, _ in variants if _identifier(card)}
+            if raw and _identifier(raw) and declared_ids and _identifier(raw) not in declared_ids:
+                conflict_keys.add(key)
+                rejected["identity_conflict"] += 1
+                continue
             if raw and _url_key(effective) not in own_urls and not (own_id and _identifier(raw) == own_id):
                 candidate, reason = _candidate(dict(raw, url=effective), config, anchor, kind,
                                                source="booking_page", base=effective)
@@ -559,6 +571,13 @@ def comparable_quote(raw: dict, candidate: dict, stays: dict[str, tuple[str, int
     if available and raw_price is not None and (price is None or price <= 0):
         return None, "invalid_price"
     raw_url = raw.get("url")
+    if public:
+        property_url = _property_url(raw_url, candidate["url"])
+        if property_url and _url_key(property_url) != _url_key(candidate["url"]):
+            return None, "identity_conflict"
+        offer_id = _identifier({"property_id": raw.get("property_id")})
+        if offer_id and offer_id not in {candidate["property_id"], _url_key(candidate["url"])}:
+            return None, "identity_conflict"
     url = (_property_url(raw_url, candidate["url"]) or candidate["url"]) if public else (_string(raw_url) or candidate["url"])
     quote = {"property_id": candidate["property_id"], "date": checkin, "checkin": checkin, "checkout": checkout,
              "currency": code, "price": price, "available": available, "max_guests": limit, "guests": party,
@@ -651,6 +670,11 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
     per_night = coverage["per_night"] = {}
 
     def harvest(item: dict, candidate: dict, day: str, priced: set[str]) -> None:
+        declared_id = _identifier(item)
+        if (declared_id and candidate["property_id"] != _url_key(candidate["url"])
+                and declared_id != candidate["property_id"]):
+            rejected["identity_conflict"] += 1
+            return
         if property_type(item) and type_key(property_type(item)) != type_key(candidate["property_type"]):
             rejected["type_mismatch"] += 1
             return
@@ -703,6 +727,7 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
                 continue
             url, candidate = queue.pop(0)
             before = len(errors)
+            before_rejected = rejected.total()
             if candidate is None:
                 night["search_pages_requested"] += 1
                 items, effective = _page(client, url, errors, "quote_search")
@@ -723,10 +748,12 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
                     client.blocked = True
                 if _url_key(effective) != _url_key(candidate["url"]):
                     rejected["unexpected_property_redirect"] += 1
-                    continue
-                item = _match_detail(items, effective)
-                if item:
-                    harvest(item, candidate, day, priced)
+                else:
+                    item = _match_detail(items, effective)
+                    if item:
+                        harvest(item, candidate, day, priced)
+            night["request_failures"] = night.get("request_failures", 0) + len(errors) - before
+            night["rejected_offers"] = night.get("rejected_offers", 0) + rejected.total() - before_rejected
     for day, night in per_night.items():
         night["priced_properties"] = len(priced_by_day[day])
         if client.request_count >= config.max_requests:

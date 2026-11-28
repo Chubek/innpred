@@ -445,3 +445,27 @@ def test_conflicting_same_url_ids_are_not_admitted(tmp_path: Path):
     result = discover(config, fetch)
     assert result["candidates"] == []
     assert result["coverage"]["properties_rejected"]["identity_conflict"] == 1
+
+
+def test_booking_quote_rejects_conflicting_property_identity(tmp_path: Path):
+    config = load(_booking_profile(tmp_path, search_pages=1))
+    url = "https://www.booking.com/hotel/us/one.html"
+    other = "https://www.booking.com/hotel/us/two.html"
+    candidate = {"property_id": "one", "property_type": "Hotel", "url": url, "max_guests": 2}
+    offer = {"checkin": "2030-06-14", "checkout": "2030-06-15", "guests": 2,
+             "price": 100, "priceCurrency": "USD", "available": True,
+             "price_semantics": "nightly_room", "tax_included": True, "fees_included": True}
+
+    def fetch(request: str) -> str:
+        if request.endswith("/robots.txt"):
+            return "User-agent: *\nAllow: /"
+        record = {"@type": "Hotel", "name": "One", "url": url, "identifier": "one"}
+        if "searchresults" in request:
+            return _jsonld(dict(record, identifier="two", offers=offer))
+        return _jsonld(dict(record, offers=[dict(offer, url=other), dict(offer, price=150)]))
+
+    result = fetch_quotes(config, {"candidates": [candidate]}, ["2030-06-14"], [2], fetch)
+    assert not result["errors"]
+    assert [quote["price"] for quote in result["quotes"]] == [150]
+    assert result["coverage"]["quotes_rejected"] == {"identity_conflict": 2}
+    assert result["coverage"]["per_night"]["2030-06-14"]["rejected_offers"] == 2

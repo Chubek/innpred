@@ -1,0 +1,15 @@
+{
+  "type": "local",
+  "daemonize": true,
+  "init-sys": "systemd",
+  "postpone-init": true,
+  "mcp-auth": "bearer",
+  "control-auth": "password",
+  "endpoint": "/mcp",
+  "control-endpoint": "/mcp/cmd",
+  "mcp-port": 8888,
+  "control-port": 8833,
+  "reverse-proxy": "none",
+  "kronize-scraper": true,
+  "scrape-delay": "1h"
+}

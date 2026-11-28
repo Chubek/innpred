@@ -348,12 +348,14 @@ def parse_amount(value: object, *, locale: str | None = None, currency: str | No
     text = unicodedata.normalize("NFKC", str(value)).strip()
     codes = re.findall(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])", text)
     if codes:
-        if code is None or any(part.upper() != code for part in codes) or len(codes) != 1:
+        if (code is None or len(codes) != 1 or codes[0].upper() != code
+                or not (text.startswith(codes[0]) or text.endswith(codes[0]))):
             return None
         text = re.sub(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])", "", text).strip()
     symbols = [char for char in text if char in _SYMBOLS]
     if symbols:
-        if len(symbols) != 1 or code is None or code not in _SYMBOLS[symbols[0]]:
+        if (len(symbols) != 1 or code is None or code not in _SYMBOLS[symbols[0]]
+                or not (text.startswith(symbols[0]) or text.endswith(symbols[0]))):
             return None
         text = text.replace(symbols[0], "").strip()
     if not text or not text.isascii():
@@ -390,7 +392,8 @@ def _offer_rejection(raw: dict) -> str:
     if semantics is not None and (not isinstance(semantics, str) or semantics.casefold() not in
                                   {"nightly_room", "total_stay"}):
         return "incompatible_price_semantics"
-    for names in (("guests", "guest_count", "numberOfGuests"), ("currency", "priceCurrency"),
+    for names in (("checkin", "checkinDate"), ("checkout", "checkoutDate"), ("date", "stayDate"),
+                  ("guests", "guest_count", "numberOfGuests"), ("currency", "priceCurrency"),
                   ("price", "nightlyPrice"), ("price_semantics", "priceSemantics")):
         values = [raw[key] for key in names if raw.get(key) is not None]
         if len(values) > 1 and any(value != values[0] for value in values[1:]):

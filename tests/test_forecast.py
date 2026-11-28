@@ -10,7 +10,7 @@ import pytest
 
 from innpred.config import load
 from innpred.forecast import (
-    FEATURE_NAMES, MAX_MULTIPLIER, PRIOR_WEIGHTS, build_features, build_model, fit_ridge,
+    FEATURE_NAMES, MAX_MULTIPLIER, PRIOR_WEIGHTS, backtest, build_features, build_model, fit_ridge,
     forecast_trace, history_rows,
 )
 
@@ -120,7 +120,8 @@ def test_ridge_model_fit_and_forecast(tmp_path: Path):
     assert model["baseline_gain"]["mae_delta"] < 0
     forecast = forecast_trace(market, occupancy, [2, 2, 3], model, config)
     assert forecast["status"] == "ok"
-    assert forecast["method"] == "ridge"
+    assert forecast["method"] == "market_median"
+    assert [row["price"] for row in forecast["trace"]] == [150.0, 170.0, 185.0]
     assert len(forecast["trace"]) == 3
     assert forecast["quality"]["observed_nights"] == 3
     for row in forecast["trace"]:
@@ -150,7 +151,8 @@ def test_validation_splits_on_decision_date_not_stay_date(tmp_path: Path):
     start = date(2025, 1, 1)
     records = []
     for index in range(12):
-        stay = date(2025, 12, 31) - timedelta(days=index)
+        stay = (date(2025, 12, 31) - timedelta(days=index) if index >= 8
+                else start + timedelta(days=index))
         median = 100.0 + index
         records.append({
             "date": stay.isoformat(),
@@ -165,7 +167,8 @@ def test_validation_splits_on_decision_date_not_stay_date(tmp_path: Path):
     assert validation["split_field"] == "decision_date"
     assert validation["start_date"] == "2025-01-11"
     assert validation["boundary_decision_date"] == "2025-01-11"
-    assert validation["training_decision_date_max"] == "2025-01-10"
+    assert validation["training_decision_date_max"] == "2025-01-08"
+    assert validation["excluded_unfinished_training_stays"] == 2
     # Stay dates descend, so these held stays are not the latest stay dates.
     assert validation["held_stay_date_min"] == "2025-12-20"
     assert validation["held_stay_date_max"] == "2025-12-21"
@@ -176,7 +179,7 @@ def test_validation_splits_on_decision_date_not_stay_date(tmp_path: Path):
 def test_invalid_decision_date_is_provenance_not_a_valid_date(tmp_path: Path):
     history = _history(tmp_path)
     payload = json.loads(history.read_text(encoding="utf-8"))
-    payload["rows"][0]["decision_date"] = "2025-01-01junk"
+    payload["rows"][0]["decision_date"] = "2025-01-01Tbad-clock"
     write_json(history, payload)
     config = load(_profile(tmp_path, history=history, min_rows=8))
     model = build_model(config, _market([100.0]), {}, [], [])
@@ -324,3 +327,21 @@ def test_missing_night_imputation_and_no_data(tmp_path: Path):
     assert empty["reason"] == "no priced comparable offers in a single currency"
     with pytest.raises(ValueError):
         forecast_trace(_market([100.0]), occupancy, [2, 2], model, config)
+
+def test_carry_forward_matches_party_size(tmp_path: Path):
+    config = load(_profile(tmp_path))
+    market = _market([100.0, None, None])
+    forecast = forecast_trace(market, {}, [2, 3, 2], {}, config)
+    assert [row["market_median"] for row in forecast["trace"]] == [100.0, None, 100.0]
+
+
+def test_backtest_waits_for_completed_stays(tmp_path: Path):
+    history = _history(tmp_path)
+    records = json.loads(history.read_text())["rows"]
+    records[0]["date"] = "2025-12-31"
+    write_json(history, {"rows": records})
+    config = load(_profile(tmp_path, history=history))
+    report = backtest(config)
+    assert report["evaluated_rows"] == 3
+    assert report["folds"][0]["first_decision"] == "2025-06-10"
+    assert [fold["training_rows"] for fold in report["folds"]] == [8, 9, 10]

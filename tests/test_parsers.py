@@ -88,6 +88,7 @@ def test_schema_graph_itemlist_and_candidate_links():
     ("1,23", "en-US", "USD", None), ("1.23", "de-DE", "EUR", None),
     ("$100", None, None, None), ("€100", None, "USD", None),
     ("USD 100 EUR", None, "USD", None), ("1e3", None, "USD", None),
+    ("1$20", None, "USD", None), ("1USD20", None, "USD", None),
     ("-1", None, "USD", None), (True, None, "USD", None),
     ("12.00", "xx-XX", "USD", None), ("NaN", None, "USD", None),
 ])

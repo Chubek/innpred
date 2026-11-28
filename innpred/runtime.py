@@ -289,13 +289,14 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                         guests = list(config.guest_counts)
                         waiting.payload.update(horizon=horizon, guest_counts=guests)
                         # Reuse is independent of occupancy; the trainer sees the new state.
-                        hit = _fresh_market(config, horizon, guests) if gate is not None else None
+                        claim = gate.claim(waiting.cycle_id) if gate is not None and not waiting.claimed else None
+                        hit = (_fresh_market(config, horizon, guests)
+                               if claim is not None and not claim.allowed else None)
                         if hit is not None:
                             from .cache import MarketCache
 
                             source_cycle, cached_market = hit
-                            decision = gate.due()
-                            policy = decision.policy_state().as_dict()
+                            policy = claim.policy_state().as_dict()
                             market = dict(cached_market)
                             market["acquisition"] = {**cached_market["acquisition"], "cache_reused": True,
                                                      "source_cycle_id": source_cycle}
@@ -307,8 +308,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                             waiting.claimed = True
                             bus.note("scraping.metrics", waiting.cycle_id, status=market["status"], detail={
                                 "metrics": market["scraping_metrics"], "acquisition_policy": policy})
-                        elif gate is not None and not waiting.claimed:
-                            claim = gate.claim(waiting.cycle_id)
+                        elif claim is not None:
                             policy = claim.policy_state().as_dict()
                             waiting.payload["acquisition_policy"] = policy
                             if not claim.allowed:

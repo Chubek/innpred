@@ -12,6 +12,7 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
+from innml import dump_document, load_document
 from innpred.blotter import Blotter
 from innpred.cache import MarketCache
 from innpred.captures import verify_captures
@@ -83,13 +84,15 @@ class Operations:
 
     def profile_read(self):
         """Read configured profile and available editable keys."""
-        return {"profile": tomllib.loads(self.profile.read_text()), "editable": SETTINGS}
+        doc = (load_document(self.profile, "profile") if self.profile.suffix == ".innml"
+               else tomllib.loads(self.profile.read_text()))
+        return {"profile": doc, "editable": SETTINGS}
 
     def profile_update(self, changes: dict):
         """Update named profile settings atomically. Use null to restore a default."""
         if self._active():
             raise ValueError("stop the active job before changing its settings")
-        doc = tomllib.loads(self.profile.read_text())
+        doc = self.profile_read()["profile"]
         for section, patch in changes.items():
             if section not in SETTINGS or not isinstance(patch, dict):
                 raise ValueError("unknown settings section")
@@ -101,10 +104,10 @@ class Operations:
                 else:
                     doc.setdefault(section, {})[key] = value
         # Validate with InnPRED in the same directory to preserve relative paths.
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.profile.parent, delete=False) as f:
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.profile.parent, suffix=self.profile.suffix, delete=False) as f:
             tmp = Path(f.name)
         try:
-            tmp.write_text("\n".join(f"[{json.dumps(section)}]\n" + "\n".join(
+            tmp.write_text(dump_document("profile", doc) if self.profile.suffix == ".innml" else "\n".join(f"[{json.dumps(section)}]\n" + "\n".join(
                 f"{json.dumps(k)} = {literal(v)}" for k, v in values.items()) + "\n"
                 for section, values in doc.items()))
             load(tmp)
@@ -160,6 +163,8 @@ class Operations:
         path = {"history": c.history_file, "feed": c.provider_file}.get(kind)
         if path is None:
             raise ValueError("requested file input is not configured")
+        if path.suffix == ".innml":
+            return load_document(path, "market" if kind == "feed" else kind)
         return json.loads(path.read_text())
 
     def input_write(self, kind: str, data: dict):
@@ -177,7 +182,18 @@ class Operations:
             raise ValueError("invalid input kind, shape or provider")
         if not path:
             raise ValueError("input file is not configured")
-        atomic_json(path, data)
+        if path.suffix == ".innml":
+            document_kind = "market" if kind == "feed" else kind
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                tmp = Path(stream.name)
+            try:
+                tmp.write_text(dump_document(document_kind, data), encoding="utf-8")
+                load_document(tmp, document_kind)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            atomic_json(path, data)
         return {"updated": kind}
 
     def market_cycles(self, limit: int = 20):

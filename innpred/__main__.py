@@ -21,7 +21,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.exit(2, f"innpred: {exc}\n")
     parser.add_argument("--profile", default=os.environ.get("INNPRED_PROFILE"),
-                        help="TOML profile path (defaults to INNPRED_PROFILE)")
+                        help="TOML or InnML profile path (defaults to INNPRED_PROFILE)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--backtest", action="store_true", help="evaluate historical rates and print JSON")
     mode.add_argument("--once", action="store_true", help="run one audited cycle and exit")

@@ -30,3 +30,7 @@ See the [extraction compatibility matrix](docs/extraction-compatibility.md) and 
 ## Remote control
 
 The optional [MCP and curl server](addons/mcp/README.md) exposes profile settings, acquisition stages, forecasts, supervisor controls, commit verification/repair and offline capture inspection. Preview installation with `./bin/deploy-mcp.sh --config InnPREDMCP.json --dry-run`.
+
+### InnML
+
+Profiles, market feeds, occupancy snapshots and training history can also be written in InnML. See the [language reference and backend build instructions](innml/README.md) and the [offline profile](examples/profile-offline.innml).

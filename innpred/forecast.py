@@ -5,6 +5,7 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
+from pathlib import Path
 from sys import float_info
 
 from .config import Config
@@ -494,6 +495,16 @@ def _holdout(
     return validation, None
 
 
+def _read_history(path):
+    path = Path(path)
+    if path.suffix == ".innml":
+        from innml import load_document
+
+        return load_document(path, "history")
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
 def build_model(
     config: Config, market: dict, occupancy: dict, horizon: list[str], guest_counts: list[int],
 ) -> dict:
@@ -512,8 +523,7 @@ def build_model(
                      validation_reason="history_not_configured")
         return model
     try:
-        with open(history_file, encoding="utf-8") as stream:
-            history = _history_samples(json.load(stream), _currency(market, config), config)
+        history = _history_samples(_read_history(history_file), _currency(market, config), config)
     except (OSError, ValueError) as exc:
         model.update(fallback_reason="history_unavailable", validation_reason="history_unavailable",
                      detail=str(exc))
@@ -673,8 +683,7 @@ def backtest(config: Config) -> dict:
     """
     if config.history_file is None or not config.currency:
         raise ValueError("backtest requires model.history_file and source.currency")
-    with config.history_file.open(encoding="utf-8") as stream:
-        history = json.load(stream)
+    history = _read_history(config.history_file)
     # Each validation row needs a decision date and a stay date.
     records = history.get("rows") if isinstance(history, dict) else history
     if not isinstance(records, list):

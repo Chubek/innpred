@@ -181,8 +181,13 @@ def _search_template(value: str, pages: int) -> None:
 def load(path: str | Path, *, once: bool = False) -> Config:
     """Read a profile; resolve its filesystem paths relative to the TOML file."""
     profile = Path(path).expanduser().resolve()
-    with profile.open("rb") as stream:
-        data = tomllib.load(stream)
+    if profile.suffix == ".innml":
+        from innml import load_document
+
+        data = load_document(profile, "profile")
+    else:
+        with profile.open("rb") as stream:
+            data = tomllib.load(stream)
 
     def table(name: str) -> dict:
         result = data.get(name, {})

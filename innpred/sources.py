@@ -111,8 +111,13 @@ def _read_feed(config: Config) -> dict:
         raise ValueError(f"invalid JSON constant {value}")
 
     if config.provider == "file":
-        with config.provider_file.open(encoding="utf-8") as stream:
-            result = json.load(stream, parse_constant=invalid_constant)
+        if config.provider_file.suffix == ".innml":
+            from innml import load_document
+
+            result = load_document(config.provider_file, "market")
+        else:
+            with config.provider_file.open(encoding="utf-8") as stream:
+                result = json.load(stream, parse_constant=invalid_constant)
     else:
         from .hooks import run_hook
 

@@ -1,6 +1,7 @@
 PYTHON ?= python3
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c11 -fPIC
+LIBSTONE_DIR ?= third_party/libstone
 PREFIX ?= /usr/local
 PIP_FLAGS ?= --no-deps --no-build-isolation
 
@@ -37,3 +38,13 @@ clean:
 	rm -f examples/market-cache.sqlite3* examples/message-dedup.sqlite3* examples/message-journal.sqlite3* examples/canonical-output.sqlite3*
 	rm -rf audit-backups examples/audit-backups
 	rm -f examples/forecast-live.json examples/audit-live.json examples/model-live.json
+
+.PHONY: innml-backend test-innml
+innml-backend: build/innml-reader
+
+build/innml-reader: innml/reader.cpp $(LIBSTONE_DIR)/firestone/libdsl/LibDSL.hpp
+	mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -I"$(LIBSTONE_DIR)/firestone/libdsl" $< $(LDFLAGS) -o $@
+
+test-innml: innml-backend
+	$(PYTHON) -m pytest -q tests/test_innml.py

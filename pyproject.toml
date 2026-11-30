@@ -18,12 +18,13 @@ browser = ["playwright>=1.40"]
 
 [project.scripts]
 innpred = "innpred.__main__:main"
+innml = "innml.__main__:main"
 
 [tool.setuptools]
 include-package-data = true
 
 [tool.setuptools.packages.find]
-include = ["innpred*"]
+include = ["innpred*", "innml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

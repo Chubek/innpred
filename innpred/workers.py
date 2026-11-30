@@ -54,9 +54,10 @@ def _read_occupancy(config: Config) -> dict:
 
     if config.logistics_script is None:
         if config.occupancy_file.suffix == ".innml":
-            from innml import load_document
+            from innml import compile_document
+            from innml.domain import _occupancy_state
 
-            return _validate_occupancy(load_document(config.occupancy_file, "occupancy"))
+            return _occupancy_state(compile_document(config.occupancy_file, "occupancy"))
         return _validate_occupancy(read_json(config.occupancy_file))
     # A logistics hook is operator-trusted Python, never code from a market feed.
     from .hooks import run_hook

@@ -1,6 +1,7 @@
 PYTHON ?= python3
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c11 -fPIC
+CXXFLAGS ?= -O2 -Wall -Wextra
 LIBSTONE_DIR ?= third_party/libstone
 PREFIX ?= /usr/local
 PIP_FLAGS ?= --no-deps --no-build-isolation
@@ -39,12 +40,31 @@ clean:
 	rm -rf audit-backups examples/audit-backups
 	rm -f examples/forecast-live.json examples/audit-live.json examples/model-live.json
 
-.PHONY: innml-backend test-innml
+.PHONY: innml-backend install-innml-reader offline-smoke-innml test-innml
 innml-backend: build/innml-reader
 
-build/innml-reader: innml/reader.cpp $(LIBSTONE_DIR)/firestone/libdsl/LibDSL.hpp
+LIBSTONE_HEADER := $(LIBSTONE_DIR)/firestone/libdsl/LibDSL.hpp
+
+$(LIBSTONE_HEADER):
+	@test -f "$@" || { \
+		echo 'Missing $@. Initialize third_party/libstone or set LIBSTONE_DIR.' >&2; exit 1; \
+	}
+
+build/innml-reader: innml/reader.cpp $(LIBSTONE_HEADER) Makefile
 	mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -I"$(LIBSTONE_DIR)/firestone/libdsl" $< $(LDFLAGS) -o $@
 
+install-innml-reader: innml-backend
+	install -D -m 755 build/innml-reader "$(DESTDIR)$(PREFIX)/bin/innml-reader"
+
+offline-smoke-innml: innml-backend
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	mkdir "$$tmp/modules"; \
+	cp examples/innml/*.innml "$$tmp"; \
+	cp examples/innml/modules/*.innml "$$tmp/modules"; \
+	for file in "$$tmp/"*.innml; do $(PYTHON) -m innml check "$$file"; done; \
+	$(PYTHON) -m innpred --profile "$$tmp/profile-offline.innml" --once; \
+	$(PYTHON) -m innpred --profile "$$tmp/profile-offline.innml" --verify
+
 test-innml: innml-backend
-	$(PYTHON) -m pytest -q tests/test_innml.py
+	$(PYTHON) -m pytest -q tests/test_innml*.py

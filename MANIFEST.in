@@ -1,10 +1,13 @@
 include README.md LICENSE requirements*.txt Makefile .env.example .gitignore
 include pyproject.toml setup.py
+include third_party/libstone/LICENSE
+include third_party/libstone/firestone/libdsl/LibDSL.hpp
+include addons/mcp/operations.py
 recursive-include c *.h *.c
 recursive-include bin *.sh
 recursive-include docs *.md
 recursive-include examples *.toml *.json *.innml
 recursive-include innml *.md *.cpp
 recursive-include profiles *.py
-recursive-include tests *.py *.json *.toml *.txt
+recursive-include tests *.py *.json *.toml *.txt *.innml
 recursive-include packaging *

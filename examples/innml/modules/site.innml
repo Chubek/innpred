@@ -1,0 +1,4 @@
+(module
+  (define currency USD)
+  (define property-type Hotel)
+  (export currency property-type))

@@ -498,11 +498,18 @@ def _holdout(
 def _read_history(path):
     path = Path(path)
     if path.suffix == ".innml":
-        from innml import load_document
+        from innml import compile_document
 
-        return load_document(path, "history")
+        return compile_document(path, "history").data
     with path.open(encoding="utf-8") as stream:
         return json.load(stream)
+
+
+def _require_history_rows(history: object) -> list:
+    records = history.get("rows") if isinstance(history, dict) else history
+    if not isinstance(records, list):
+        raise ValueError("history requires an array of rows")
+    return records
 
 
 def build_model(
@@ -683,11 +690,15 @@ def backtest(config: Config) -> dict:
     """
     if config.history_file is None or not config.currency:
         raise ValueError("backtest requires model.history_file and source.currency")
-    history = _read_history(config.history_file)
     # Each validation row needs a decision date and a stay date.
-    records = history.get("rows") if isinstance(history, dict) else history
-    if not isinstance(records, list):
-        raise ValueError("history requires an array of rows")
+    if Path(config.history_file).suffix == ".innml":
+        from innml.domain import check_document
+
+        history = check_document(config.history_file, "history").data
+        records = history["rows"]
+    else:
+        history = _read_history(config.history_file)
+        records = _require_history_rows(history)
     samples = _history_samples(history, config.currency, config)
     dated = [s for s in samples.samples
              if s.decision is not None and s.stay is not None and not s.feature_exclusions]

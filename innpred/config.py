@@ -1,4 +1,4 @@
-"""Load and validate a TOML operating profile."""
+"""Load and validate a TOML or InnML operating profile."""
 from __future__ import annotations
 
 import math
@@ -179,16 +179,18 @@ def _search_template(value: str, pages: int) -> None:
 
 
 def load(path: str | Path, *, once: bool = False) -> Config:
-    """Read a profile; resolve its filesystem paths relative to the TOML file."""
+    """Read a profile; resolve its filesystem paths relative to the profile file."""
     profile = Path(path).expanduser().resolve()
     if profile.suffix == ".innml":
-        from innml import load_document
+        from innml import compile_document
+        from innml.domain import _profile_config
 
-        data = load_document(profile, "profile")
-    else:
-        with profile.open("rb") as stream:
-            data = tomllib.load(stream)
+        return _profile_config(compile_document(profile, "profile"), once=once)
+    with profile.open("rb") as stream:
+        return _config_from_data(tomllib.load(stream), profile, once=once)
 
+
+def _config_from_data(data: dict, profile: Path, *, once: bool = False) -> Config:
     def table(name: str) -> dict:
         result = data.get(name, {})
         if not isinstance(result, dict):

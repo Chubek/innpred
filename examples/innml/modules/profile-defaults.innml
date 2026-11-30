@@ -1,0 +1,12 @@
+(module
+  (import "site.innml" as site)
+  ; The consuming profile resolves this data path relative to itself.
+  (define market-file "market.innml")
+  (define currency (ref site.currency))
+  (define property-type (ref site.property-type))
+  (define guest-counts (list 1 2 3 2))
+  (define interval-seconds (hours 1))
+  (define refresh-seconds (minutes 30))
+  (define poll-seconds 5)
+  (export market-file currency property-type guest-counts
+          interval-seconds refresh-seconds poll-seconds))

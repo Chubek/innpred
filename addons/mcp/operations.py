@@ -12,7 +12,8 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
-from innml import dump_document, load_document
+from innml import compile_document, dump_document, load_document
+from innml.domain import check_document
 from innpred.blotter import Blotter
 from innpred.cache import MarketCache
 from innpred.captures import verify_captures
@@ -84,15 +85,20 @@ class Operations:
 
     def profile_read(self):
         """Read configured profile and available editable keys."""
-        doc = (load_document(self.profile, "profile") if self.profile.suffix == ".innml"
-               else tomllib.loads(self.profile.read_text()))
-        return {"profile": doc, "editable": SETTINGS}
+        if self.profile.suffix == ".innml":
+            compilation = compile_document(self.profile, "profile")
+            return {"profile": compilation.data, "editable": SETTINGS,
+                    "composed": compilation.composed}
+        return {"profile": tomllib.loads(self.profile.read_text()), "editable": SETTINGS}
 
     def profile_update(self, changes: dict):
         """Update named profile settings atomically. Use null to restore a default."""
         if self._active():
             raise ValueError("stop the active job before changing its settings")
-        doc = self.profile_read()["profile"]
+        snapshot = self.profile_read()
+        if snapshot.get("composed"):
+            raise ValueError("composed documents are read-only; edit their source literals instead")
+        doc = snapshot["profile"]
         for section, patch in changes.items():
             if section not in SETTINGS or not isinstance(patch, dict):
                 raise ValueError("unknown settings section")
@@ -110,7 +116,10 @@ class Operations:
             tmp.write_text(dump_document("profile", doc) if self.profile.suffix == ".innml" else "\n".join(f"[{json.dumps(section)}]\n" + "\n".join(
                 f"{json.dumps(k)} = {literal(v)}" for k, v in values.items()) + "\n"
                 for section, values in doc.items()))
-            load(tmp)
+            if self.profile.suffix == ".innml":
+                check_document(tmp, "profile")
+            else:
+                load(tmp)
             os.replace(tmp, self.profile)
         finally:
             tmp.unlink(missing_ok=True)
@@ -164,7 +173,8 @@ class Operations:
         if path is None:
             raise ValueError("requested file input is not configured")
         if path.suffix == ".innml":
-            return load_document(path, "market" if kind == "feed" else kind)
+            document_kind = "market" if kind == "feed" else kind
+            return load_document(path, document_kind)
         return json.loads(path.read_text())
 
     def input_write(self, kind: str, data: dict):
@@ -184,11 +194,13 @@ class Operations:
             raise ValueError("input file is not configured")
         if path.suffix == ".innml":
             document_kind = "market" if kind == "feed" else kind
+            if path.is_file() and compile_document(path, document_kind).composed:
+                raise ValueError("composed documents are read-only; edit their source literals instead")
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
                 tmp = Path(stream.name)
             try:
                 tmp.write_text(dump_document(document_kind, data), encoding="utf-8")
-                load_document(tmp, document_kind)
+                check_document(tmp, document_kind)
                 os.replace(tmp, path)
             finally:
                 tmp.unlink(missing_ok=True)

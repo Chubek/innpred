@@ -1,0 +1,18 @@
+; The file provider needs no network or credentials.
+(profile
+  (import "modules/profile-defaults.innml" as defaults)
+  (source (provider file) (provider_file (ref defaults.market-file))
+          (property_type (ref defaults.property-type))
+          (latitude 40.7300) (longitude -73.9900)
+          (radius_km 5.0) (currency (ref defaults.currency)))
+  (forecast (guests 2) (guest_counts (ref defaults.guest-counts))
+            (nights 4) (start_date "2030-06-14"))
+  (schedule (interval_seconds (ref defaults.interval-seconds))
+            (refresh_interval_seconds (ref defaults.refresh-seconds))
+            (poll_seconds (ref defaults.poll-seconds)))
+  (paths (occupancy_file "occupancy.innml")
+         (output_file "forecast.json") (audit_file "audit.json")
+         (model_file "model.json") (blotter_dir "blotter")
+         (refresh_state_file "refresh-state.json") (market_cache_file "market-cache.sqlite3"))
+  (model (history_file "history.innml") (l2 1.0) (min_training_rows 8))
+  (triggers (reservations 1) (occupied_rooms 1) (empty_rooms 1)))

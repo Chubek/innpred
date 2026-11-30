@@ -1,0 +1,5 @@
+(occupancy
+  (define occupied 17)
+  (reservations 12)
+  (occupied_rooms (ref occupied))
+  (empty_rooms 8))

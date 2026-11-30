@@ -33,4 +33,4 @@ The optional [MCP and curl server](addons/mcp/README.md) exposes profile setting
 
 ### InnML
 
-Profiles, market feeds, occupancy snapshots and training history can also be written in InnML. See the [language reference and backend build instructions](innml/README.md) and the [offline profile](examples/profile-offline.innml).
+Profiles, market feeds, occupancy snapshots and training history can also be written in InnML. InnML supports reusable definitions and relative module imports; `python -m innml check FILE` validates one document offline without starting a forecast. The native reader is optional for TOML and JSON workflows. See the [language reference and build instructions](innml/README.md) and the [composed offline profile](examples/innml/profile-offline.innml). Run `make offline-smoke-innml` to check all four example inputs, run one cycle in a temporary directory, and verify its committed outputs.

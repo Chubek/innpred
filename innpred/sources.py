@@ -112,12 +112,11 @@ def _read_feed(config: Config) -> dict:
 
     if config.provider == "file":
         if config.provider_file.suffix == ".innml":
-            from innml import load_document
+            from innml.domain import check_document
 
-            result = load_document(config.provider_file, "market")
-        else:
-            with config.provider_file.open(encoding="utf-8") as stream:
-                result = json.load(stream, parse_constant=invalid_constant)
+            return check_document(config.provider_file, "market").data
+        with config.provider_file.open(encoding="utf-8") as stream:
+            result = json.load(stream, parse_constant=invalid_constant)
     else:
         from .hooks import run_hook
 
@@ -130,6 +129,10 @@ def _read_feed(config: Config) -> dict:
                           uid=getattr(config, "hook_uid", None),
                           label="trusted provider script")
         result = json.loads(stdout, parse_constant=invalid_constant)
+    return _validate_feed_shape(result)
+
+
+def _validate_feed_shape(result: object) -> dict:
     if not isinstance(result, dict):
         raise ValueError("authorized provider must return a JSON object")
     for name, expected in (("source", dict), ("properties", list), ("quotes", list), ("coverage", dict)):

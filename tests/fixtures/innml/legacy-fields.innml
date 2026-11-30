@@ -1,0 +1,7 @@
+(history
+  (define old.value)
+  (import "./plain.innml")
+  ("export" null)
+  (values (list ref old.value true "true" false "false" null "null"
+                01 "1" 1 (hours 0)
+                (record (define simple) (import simple) ("ref" "β")))))

@@ -2,6 +2,8 @@
 import json
 import shutil
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,6 +56,48 @@ def test_deploy_example_and_protocol(tmp_path):
     assert len(rpc(ops, request)["result"]["tools"]) == len(ops.tools)
     request.update(method="tools/call", params={"name":"unknown"})
     assert rpc(ops, request)["result"]["isError"]
+
+
+def test_commit_and_capture_tools(tmp_path):
+    for name in ("profile-offline.toml", "market.json", "history.json", "occupancy.json"):
+        shutil.copy(ROOT / "examples" / name, tmp_path)
+    profile = tmp_path / "profile-offline.toml"
+    profile.write_text(profile.read_text().replace("/dev/shm/innpred-offline", "blotter"))
+    ops = Operations(profile)
+    assert ops.call("capture_verify", {})["status"] == "missing"
+    try:
+        ops.cycle_start()
+        assert ops.child.wait(30) == 0
+        assert ops.call("commit_verify", {})["status"] == "ok"
+        (tmp_path / "forecast.json").write_text("{}\n")
+        drift = ops.call("commit_verify", {})
+        assert drift["status"] == "drift" and "forecast" in drift["mismatched"]
+        report = ops.call("commit_repair", {})
+        assert report["status"] == "ok" and "forecast" in report["restored"]
+    finally:
+        ops.service_stop()
+
+    class Running:
+        def poll(self):
+            return None
+
+    ops.child = Running()
+    with pytest.raises(ValueError, match="stop the active job"):
+        ops.call("commit_repair", {})
+    ops.child = None
+
+    captures = tmp_path / "captures"
+    captures.mkdir()
+    (captures / "capture.json").write_text(json.dumps({
+        "origin": "https://example.test", "authorization_tag": "operator-reference-1",
+        "capture_time": "2025-01-01T12:00:00+00:00", "sanitized": True, "page_kind": "property",
+        "body": '<div data-testid="property-card"><a href="/hotel/a">A</a></div>'}))
+    profile.write_text(profile.read_text().replace(
+        'provider_file = "market.json"',
+        'provider_file = "market.json"\ncompatibility_capture_dir = "captures"'))
+    report = Operations(profile).call("capture_verify", {})
+    assert report["status"] == "ok"
+    assert report["authorized_captures"]["representations"] == ["property_card", "property_link"]
 
 
 def test_http_auth_and_dispatch(monkeypatch):
@@ -118,3 +162,32 @@ def test_staged_install(tmp_path, monkeypatch):
     assert Operations(cfg["profile"]).profile_read()["profile"]["source"]["provider"] == "file"
     assert (base/"credentials.env").stat().st_mode & 0o777 == 0o600
     assert (tmp_path/".config/systemd/user/innpred-scrape.timer").is_file()
+
+
+def test_deploy_wrapper_from_elsewhere_and_symlink(tmp_path):
+    wrapper = ROOT / "bin" / "deploy-mcp.sh"
+    config = tmp_path / "InnPREDMCP.json"
+    shutil.copy(ROOT / "InnPREDMCP.json", config)
+    env = {**os.environ, "PYTHON": sys.executable}
+
+    def run(command):
+        return subprocess.run([str(command), "--config", "InnPREDMCP.json", "--dry-run"],
+                              cwd=tmp_path, env=env, text=True, capture_output=True)
+
+    result = run(wrapper)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["mcp_port"] == 8888
+
+    links = tmp_path / "links"
+    links.mkdir()
+    link = links / "deploy-mcp.sh"
+    link.symlink_to(os.path.relpath(wrapper, links))
+    result = run(link)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["type"] == "local"
+
+    failure = subprocess.run([str(wrapper), "--config", "InnPREDMCP.json",
+                              "--mcp-port", "0", "--dry-run"],
+                             cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert failure.returncode != 0
+    assert "invalid port" in failure.stderr

@@ -14,6 +14,8 @@ from pathlib import Path
 
 from innpred.blotter import Blotter
 from innpred.cache import MarketCache
+from innpred.captures import verify_captures
+from innpred.commit import repair_cycle_commit, verify_cycle_commit
 from innpred.config import load
 from innpred.forecast import backtest, build_model, forecast_trace
 from innpred.parsers import offers, records
@@ -55,7 +57,8 @@ class Operations:
         self.mode = None
         self.tools = {name: getattr(self, name) for name in dir(type(self))
                       if name.startswith(("profile_", "input_", "cycle_", "service_", "market_",
-                                          "history_", "model_", "forecast_", "diagnostics_", "page_"))}
+                                          "history_", "model_", "forecast_", "diagnostics_", "page_",
+                                          "commit_", "capture_"))}
 
     def catalog(self):
         result = []
@@ -239,6 +242,20 @@ class Operations:
         if kind in {"forecast", "model"}:
             return read_json(c.output_file if kind == "forecast" else c.model_file)
         raise ValueError("unknown diagnostic")
+
+    def commit_verify(self):
+        """Check committed cycle outputs, canonical store and archived market against the validated record."""
+        return verify_cycle_commit(load(self.profile))
+
+    def commit_repair(self):
+        """Restore drifted cycle outputs from one validated record; requires the supervisor stopped."""
+        if self._active():
+            raise ValueError("stop the active job before repairing its outputs")
+        return repair_cycle_commit(load(self.profile))
+
+    def capture_verify(self):
+        """Inspect operator-supplied sanitized captures offline; establishes no live compatibility."""
+        return verify_captures(load(self.profile).compatibility_capture_dir)
 
     def market_discover(self):
         """Begin manual acquisition, reserving the normal live refresh budget."""

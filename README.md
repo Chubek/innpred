@@ -29,4 +29,4 @@ See the [extraction compatibility matrix](docs/extraction-compatibility.md) and 
 
 ## Remote control
 
-The optional [MCP and curl server](addons/mcp/README.md) exposes profile settings, acquisition stages, forecasts and supervisor controls. Preview installation with `./bin/deploy-mcp.sh --config InnPREDMCP.json --dry-run`.
+The optional [MCP and curl server](addons/mcp/README.md) exposes profile settings, acquisition stages, forecasts, supervisor controls, commit verification/repair and offline capture inspection. Preview installation with `./bin/deploy-mcp.sh --config InnPREDMCP.json --dry-run`.

@@ -15,6 +15,8 @@ For an MCP client, set its command to python3, its working directory to the repo
 ./bin/deploy-mcp.sh --config InnPREDMCP.json --override postpone-init=false
 ```
 
+The launcher honors `PYTHON` (default `python3`), adds the checkout to `PYTHONPATH`, and leaves the working directory unchanged, so relative `--config` and `--profile` paths resolve from where you invoke it.
+
 For an existing remote Linux account with a verified SSH known-hosts entry, working user systemd manager and Python on PATH:
 
 ```sh
@@ -67,5 +69,9 @@ MCP tools/list and the HTTP help command return the names, descriptions and argu
 | Inspect archived market snapshots and coverage | market_cycles, market_snapshot |
 | Evaluate history or try occupancy and model changes on an archived market | history_backtest, model_fit, forecast_preview |
 | Inspect forecasts, models, audit or ring events | diagnostics_read |
+| Verify or repair committed outputs, the canonical store and the archived market | commit_verify, commit_repair |
+| Inspect operator-supplied sanitized capture envelopes offline | capture_verify |
 
 For example, send `{"command":"profile_update","arguments":{"changes":{"forecast":{"nights":2,"guest_counts":[2,3]},"model":{"l2":0.5}}}}`. Updates validate with the core profile loader before atomic replacement and rewrite TOML formatting. Filesystem paths, provider selection, credentials, executable hooks and the durable event/cycle/dedup/commit state files are operator settings provisioned on the host. Editable source settings include authorization attestation, evidence level, conversion declarations, coverage strategy, timestamp policy and hook controls; model settings include backtest folds and minimum training rows. Editable bounded-recovery settings are `paths.message_journal_tombstone_limit` (1–1000000, default 8192 acknowledgements), `paths.occupancy_events_rotation_files` (0–64, default 5), and `paths.occupancy_events_max_line_bytes` (1–16777216, default 1048576). Conversion tables are TOML inline-table arrays, validated by the core loader. Filesystem paths including capture and durability paths remain host-provisioned, not remotely editable. An attestation is not a grant of permission, and hook controls are not an adversarial security boundary. The control script is a deployment-selected **client** used by the timer. HTTP requests can invoke only catalogued operations. Run one server process for each profile. Job handles and manual-stage inputs are local to that process. Manual collection consumes the existing live request and refresh budgets. Manual normalization and forecast previews do not publish. Use cycle_start for a published, audited forecast, poll service_status, then inspect audit and forecast by cycle ID.
+
+`commit_verify` compares forecast, model, audit, the archived market snapshot, the commit record and, when configured, the canonical SQLite row and market projection against one validated cycle record. `commit_repair` rebuilds drift from that record, refuses independently valid conflicting authorities, and requires the managed supervisor to be stopped; it cannot recover without a usable record. Both report the same JSON status as the `--verify` and `--repair` CLI modes. Independent files, databases, cursors and side effects remain separate transactions, so another repair can be needed after a crash. `capture_verify` inspects only the configured `source.compatibility_capture_dir`; each envelope must carry the literal `sanitized: true` operator attestation, and the conservative privacy screen cannot prove complete sanitization. It establishes no live compatibility and never reads the network. A missing capture directory reports `status: missing`.

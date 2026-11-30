@@ -11,6 +11,8 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from innml import InnMLError
+
 from .operations import Operations
 
 VERSION = "2025-06-18"
@@ -42,6 +44,8 @@ def rpc(ops, msg):
             result = {"content": [{"type": "text", "text": json.dumps(value, allow_nan=False)}]}
         except Exception as exc:
             result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            if isinstance(exc, InnMLError):
+                result["structuredContent"] = {"diagnostic": exc.as_dict()}
     else:
         return error(-32601, "method not found")
     return {"jsonrpc": "2.0", "id": ident, "result": result}
@@ -101,7 +105,10 @@ def handler(ops, cfg, control):
                         return self.reply(200, ops.catalog())
                     return self.reply(200, ops.call(msg["command"], msg.get("arguments", {})))
                 except Exception as exc:
-                    return self.reply(400, {"error": str(exc)})
+                    error = {"error": str(exc)}
+                    if isinstance(exc, InnMLError):
+                        error["diagnostic"] = exc.as_dict()
+                    return self.reply(400, error)
             if self.headers.get("MCP-Protocol-Version", VERSION) != VERSION:
                 return self.reply(400, {"error": "unsupported MCP protocol version"})
             result = rpc(ops, msg)
@@ -119,6 +126,8 @@ def main():
     parser.add_argument("--stdio", action="store_true")
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text()) if args.config else {}
+    if cfg.get("innml_reader"):
+        os.environ["INNML_READER"] = cfg["innml_reader"]
     ops = Operations(args.profile or cfg["profile"])
     if args.stdio:
         try:

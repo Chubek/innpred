@@ -60,7 +60,7 @@ class Operations:
         self.tools = {name: getattr(self, name) for name in dir(type(self))
                       if name.startswith(("profile_", "input_", "cycle_", "service_", "market_",
                                           "history_", "model_", "forecast_", "diagnostics_", "page_",
-                                          "commit_", "capture_"))}
+                                           "commit_", "capture_", "innml_"))}
 
     def catalog(self):
         result = []
@@ -176,6 +176,40 @@ class Operations:
             document_kind = "market" if kind == "feed" else kind
             return load_document(path, document_kind)
         return json.loads(path.read_text())
+
+    def _innml_input(self, kind):
+        if kind == "profile":
+            path = self.profile
+        elif kind in {"market", "occupancy", "history"}:
+            config = load(self.profile)
+            path = {
+                "market": config.provider_file if config.provider == "file" else None,
+                "occupancy": config.occupancy_file if config.logistics_script is None else None,
+                "history": config.history_file,
+            }[kind]
+        else:
+            raise ValueError("choose profile, market, occupancy or history")
+        if path is None or path.suffix != ".innml":
+            raise ValueError(f"no InnML {kind} file is configured")
+        return path
+
+    def innml_check(self, kind: str = "profile"):
+        """Validate the configured InnML profile, market, occupancy or history file offline."""
+        compilation = check_document(self._innml_input(kind), kind)
+        return {"kind": kind, "status": "ok", "composed": compilation.composed}
+
+    def innml_compile(self, kind: str = "profile"):
+        """Compile the configured InnML profile, market, occupancy or history file to JSON data."""
+        compilation = compile_document(self._innml_input(kind), kind)
+        return {"kind": kind, "data": compilation.data, "composed": compilation.composed}
+
+    def innml_deps(self, kind: str = "profile"):
+        """List resolved import edges for the configured InnML profile, market, occupancy or history file."""
+        compilation = compile_document(self._innml_input(kind), kind)
+        return {"kind": kind, "dependencies": [
+            {"importer": str(importer), "imported": str(imported)}
+            for importer, imported in compilation.dependencies
+        ]}
 
     def input_write(self, kind: str, data: dict):
         """Replace configured occupancy, history or file-provider JSON atomically."""

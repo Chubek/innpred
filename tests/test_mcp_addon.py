@@ -15,6 +15,48 @@ from addons.mcp.server import rpc
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def innml_reader():
+    reader = Path(os.environ.get("INNML_READER") or shutil.which("innml-reader")
+                  or ROOT / "build/innml-reader")
+    if not reader.is_file():
+        pytest.skip("build make innml-backend first")
+    return reader.resolve()
+
+
+def test_innml_tools_and_structured_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setenv("INNML_READER", str(innml_reader()))
+    directory = tmp_path / "inputs"
+    shutil.copytree(ROOT / "examples/innml", directory)
+    profile = directory / "profile-offline.innml"
+    ops = Operations(profile)
+    catalog = {tool["name"]: tool for tool in ops.catalog()}
+    assert {"innml_check", "innml_compile", "innml_deps"} <= catalog.keys()
+    assert catalog["innml_check"]["inputSchema"]["required"] == []
+    assert ops.call("innml_check", {}) == {"kind": "profile", "status": "ok", "composed": True}
+    for kind in ("market", "occupancy", "history"):
+        assert ops.call("innml_check", {"kind": kind})["status"] == "ok"
+    assert ops.call("innml_compile", {})["data"]["source"]["provider_file"] == "market.innml"
+    assert ops.call("innml_deps", {"kind": "market"})["dependencies"] == [
+        {"importer": str(directory / "market.innml"),
+         "imported": str(directory / "modules/site.innml")}
+    ]
+    with pytest.raises(ValueError, match="choose profile"):
+        ops.call("innml_compile", {"kind": str(profile)})
+    with pytest.raises(ValueError, match="no InnML profile"):
+        Operations(ROOT / "examples/profile-offline.toml").call("innml_check", {})
+    assert not (directory / "forecast.json").exists()
+
+    module = directory / "modules/site.innml"
+    module.write_text("(module (define x 1) (define x 2))")
+    result = rpc(ops, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "innml_check"}})["result"]
+    assert result["isError"]
+    diagnostic = result["structuredContent"]["diagnostic"]
+    assert diagnostic["path"] == str(module)
+    assert diagnostic["code"] == "duplicate_binding"
+    assert any(note["path"] == str(profile) for note in diagnostic["related"])
+
+
 def test_profile_stages_and_published_cycle(tmp_path):
     for name in ("profile-offline.toml", "market.json", "history.json", "occupancy.json"):
         shutil.copy(ROOT / "examples" / name, tmp_path)
@@ -51,6 +93,8 @@ def test_deploy_example_and_protocol(tmp_path):
     assert dry and cfg["mcp_port"] == 9234
     with pytest.raises(ValueError):
         settings(["--mcp-bind","0.0.0.0","--mcp-auth","none"])
+    with pytest.raises(ValueError, match="absolute path"):
+        settings(["--innml-reader", "./innml-reader", "--dry-run"])
     ops = Operations(ROOT/"examples/profile-offline.toml")
     request = {"jsonrpc":"2.0","id":2,"method":"tools/list"}
     assert len(rpc(ops, request)["result"]["tools"]) == len(ops.tools)
@@ -136,12 +180,20 @@ def test_http_auth_and_dispatch(monkeypatch):
             assert (b"market_collect" in response) == (status == b"200")
 
 
-def test_staged_install(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_innml", [False, True])
+def test_staged_install(tmp_path, monkeypatch, use_innml):
     import tarfile
     from io import BytesIO
     from addons.mcp import deploy
 
-    config, _ = settings(["--config", str(ROOT/"InnPREDMCP.json")])
+    args = ["--config", str(ROOT / "InnPREDMCP.json")]
+    if use_innml:
+        reader = innml_reader()
+        directory = tmp_path / "inputs"
+        shutil.copytree(ROOT / "examples/innml", directory)
+        args += ["--profile", str(directory / "profile-offline.innml"), "--innml-reader", str(reader)]
+        monkeypatch.setenv("INNML_READER", str(tmp_path / "missing-reader"))
+    config, _ = settings(args)
     archive = BytesIO()
     deploy.bundle(config, archive)
     archive.seek(0)
@@ -162,6 +214,21 @@ def test_staged_install(tmp_path, monkeypatch):
     assert Operations(cfg["profile"]).profile_read()["profile"]["source"]["provider"] == "file"
     assert (base/"credentials.env").stat().st_mode & 0o777 == 0o600
     assert (tmp_path/".config/systemd/user/innpred-scrape.timer").is_file()
+    env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "INNML_READER"}}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "innml_check" if use_innml else "service_status"}}
+    result = subprocess.run(
+        [sys.executable, "-m", "addons.mcp.server", "--stdio", "--config", "server.json"],
+        cwd=base / "current", env=env, input=json.dumps(request) + "\n",
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    reply = json.loads(result.stdout)["result"]
+    assert not reply.get("isError"), reply
+    value = json.loads(reply["content"][0]["text"])
+    if use_innml:
+        assert value == {"kind": "profile", "status": "ok", "composed": True}
+    else:
+        assert not value["active"]
 
 
 def test_deploy_wrapper_from_elsewhere_and_symlink(tmp_path):

@@ -20,7 +20,7 @@ DEFAULT = dict(type="local", address="", user="", host_kind="", host_key="", ssh
                mcp_bind="127.0.0.1", control_bind="127.0.0.1", mcp_auth="bearer", control_auth="password",
                daemonize=True, init_sys="systemd", postpone_init=False, kronize_scraper=False,
                telnet_control=False, telnet_port=8834, scrape_delay="1h", reverse_proxy="none", proxy_target="auto", profile="",
-               control_script="addons/mcp/control/basic.sh")
+               control_script="addons/mcp/control/basic.sh", innml_reader="")
 
 
 def convert(key, value):
@@ -91,13 +91,15 @@ def settings(argv):
         raise ValueError("supply a host or container address")
     if cfg["user"] and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", cfg["user"]):
         raise ValueError("invalid user")
+    if cfg["innml_reader"] and not Path(cfg["innml_reader"]).is_absolute():
+        raise ValueError("innml-reader must be an absolute path on the destination")
     return cfg, args.dry_run
 
 
 def bundle(cfg, stream):
     script = (ROOT / cfg["control_script"]).resolve(strict=True)
     with tarfile.open(fileobj=stream, mode="w:gz") as tar:
-        for pattern in ("innpred/*.py", "addons/mcp/*.py", "examples/profile-offline.toml",
+        for pattern in ("innpred/*.py", "innml/*.py", "addons/mcp/*.py", "examples/profile-offline.toml",
                         "examples/occupancy.json", "examples/history.json", "examples/market.json"):
             for file in ROOT.glob(pattern):
                 tar.add(file, arcname=str(file.relative_to(ROOT)), recursive=False)
@@ -115,7 +117,7 @@ def install():
     releases = BASE / "releases"
     releases.mkdir(exist_ok=True)
     release = Path(tempfile.mkdtemp(dir=releases))
-    for folder in ("innpred", "addons"):
+    for folder in ("innpred", "innml", "addons"):
         shutil.copytree(folder, release / folder)
     shutil.copy2("control.sh", release / "control.sh")
     if not cfg["profile"] and not (BASE / "example").exists():
@@ -126,6 +128,8 @@ def install():
     if not profile.is_absolute():
         raise ValueError("profile must be absolute on the destination")
     from innpred.config import load
+    if cfg.get("innml_reader"):
+        os.environ["INNML_READER"] = cfg["innml_reader"]
     load(profile)
     cfg["profile"] = str(profile)
     (release / "server.json").write_text(json.dumps(cfg))

@@ -1,6 +1,6 @@
 # InnPRED MCP and remote control
 
-The add-on runs with Python 3.11+ and the standard library on Linux. Each instance manages one operator-selected TOML profile. Start with stdio from the repository root:
+The add-on runs with Python 3.11+ and the standard library on Linux. Each instance manages one operator-selected TOML or InnML profile. Start with stdio from the repository root:
 
 ```sh
 python3 -m addons.mcp.server --stdio --profile examples/profile-offline.toml
@@ -16,6 +16,8 @@ For an MCP client, set its command to python3, its working directory to the repo
 ```
 
 The launcher honors `PYTHON` (default `python3`), adds the checkout to `PYTHONPATH`, and leaves the working directory unchanged, so relative `--config` and `--profile` paths resolve from where you invoke it.
+
+The deployment bundle includes the InnML Python package. If any configured input uses InnML, [build and install the native reader](../../innml/README.md) on the destination. Put it on the service's PATH or deploy with `--innml-reader /absolute/path/to/innml-reader` (JSON key `innml_reader`). Pass `--profile` with the absolute destination path to your InnML profile and provision its modules and inputs there before deploying. TOML and JSON alone do not require the reader.
 
 For an existing remote Linux account with a verified SSH known-hosts entry, working user systemd manager and Python on PATH:
 
@@ -64,6 +66,7 @@ MCP tools/list and the HTTP help command return the names, descriptions and argu
 | --- | --- |
 | Inspect or update source, browser, budgets, dates, thresholds, schedule, model settings | profile_read, profile_update |
 | Supply occupancy, history or market feed | input_read, input_write |
+| Validate, compile or inspect the dependency graph of a configured InnML document | innml_check, innml_compile, innml_deps |
 | Start an audited cycle or continuous scheduler, inspect it, stop it | cycle_start, service_start, service_status, service_stop |
 | Inspect source capabilities, parse HTML, run individual acquisition stages | market_provider, page_parse, market_discover, market_collect, market_normalize |
 | Inspect archived market snapshots and coverage | market_cycles, market_snapshot |
@@ -75,3 +78,15 @@ MCP tools/list and the HTTP help command return the names, descriptions and argu
 For example, send `{"command":"profile_update","arguments":{"changes":{"forecast":{"nights":2,"guest_counts":[2,3]},"model":{"l2":0.5}}}}`. Updates validate with the core profile loader before atomic replacement and rewrite TOML formatting. Filesystem paths, provider selection, credentials, executable hooks and the durable event/cycle/dedup/commit state files are operator settings provisioned on the host. Editable source settings include authorization attestation, evidence level, conversion declarations, coverage strategy, timestamp policy and hook controls; model settings include backtest folds and minimum training rows. Editable bounded-recovery settings are `paths.message_journal_tombstone_limit` (1–1000000, default 8192 acknowledgements), `paths.occupancy_events_rotation_files` (0–64, default 5), and `paths.occupancy_events_max_line_bytes` (1–16777216, default 1048576). Conversion tables are TOML inline-table arrays, validated by the core loader. Filesystem paths including capture and durability paths remain host-provisioned, not remotely editable. An attestation is not a grant of permission, and hook controls are not an adversarial security boundary. The control script is a deployment-selected **client** used by the timer. HTTP requests can invoke only catalogued operations. Run one server process for each profile. Job handles and manual-stage inputs are local to that process. Manual collection consumes the existing live request and refresh budgets. Manual normalization and forecast previews do not publish. Use cycle_start for a published, audited forecast, poll service_status, then inspect audit and forecast by cycle ID.
 
 `commit_verify` compares forecast, model, audit, the archived market snapshot, the commit record and, when configured, the canonical SQLite row and market projection against one validated cycle record. `commit_repair` rebuilds drift from that record, refuses independently valid conflicting authorities, and requires the managed supervisor to be stopped; it cannot recover without a usable record. Both report the same JSON status as the `--verify` and `--repair` CLI modes. Independent files, databases, cursors and side effects remain separate transactions, so another repair can be needed after a crash. `capture_verify` inspects only the configured `source.compatibility_capture_dir`; each envelope must carry the literal `sanitized: true` operator attestation, and the conservative privacy screen cannot prove complete sanitization. It establishes no live compatibility and never reads the network. A missing capture directory reports `status: missing`.
+
+### InnML
+
+For a checkout with the reader built, start `python3 -m addons.mcp.server --stdio --profile examples/innml/profile-offline.innml`. These tools take an optional `kind`: `profile` (default), `market` (file-provider feed), `occupancy` (file-backed snapshot), or `history`. They use the paths configured by the operator; callers cannot supply paths or source text.
+
+- `innml_check` validates the selected document against its InnPRED contract and reports `kind`, `status`, and `composed`. Check data inputs individually; checking the profile does not open them.
+- `innml_compile` returns `kind`, evaluated `data`, and `composed`. Relative data paths retain their original spelling.
+- `innml_deps` returns `kind` and deterministic `dependencies` with canonical `importer` and `imported` paths.
+
+These tools do not start jobs, execute hooks, fetch market data, or write operational state. InnML errors retain their text and include a structured `diagnostic` under MCP `structuredContent` or in the HTTP control error body. For example, send `{"command":"innml_deps","arguments":{"kind":"market"}}` to the control endpoint.
+
+`profile_read` and `input_read` return evaluated data from composed documents. `profile_update` and `input_write` can atomically replace validated literal InnML documents; they reject documents with declarations or imports. Edit composed sources on the host.

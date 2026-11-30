@@ -40,6 +40,20 @@ def test_envelope_round_trip_and_validation():
         Envelope.from_dict("not-an-envelope")
 
 
+def test_stable_send_retry_reports_repeated_work(tmp_path: Path):
+    from queue import Queue
+
+    blotter = Blotter(tmp_path / "ring")
+    ingress, inbox = Queue(), Queue()
+    client = BusClient("a", ingress, inbox, blotter, tmp_path / "messages.sqlite3", tombstone_limit=2)
+    first = client.send("b", "work", {"value": 1}, "cycle")
+    assert client.send("b", "work", {"value": 1}, "cycle") == first
+    assert any(row.get("event") == "message.repeated" and row.get("status") == "retry"
+               for row in blotter.read(limit=100))
+    assert client._journal.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+    client.close()
+
+
 def test_broker_routes_one_to_one_and_suppresses_duplicates(tmp_path: Path):
     if "fork" not in mp.get_all_start_methods():
         pytest.skip("fork start method unavailable")

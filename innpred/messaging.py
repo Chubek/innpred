@@ -74,12 +74,13 @@ class BusClient:
     """Use only the shared ingress and this sender's addressed inbox."""
 
     def __init__(self, sender: str, ingress: Queue, inbox: Queue, blotter: Blotter,
-                 message_journal_file: Path | None = None) -> None:
+                 message_journal_file: Path | None = None, *, tombstone_limit: int = _DEDUP_LIMIT) -> None:
         self.sender = sender
         self._ingress = ingress
         self._inbox = inbox
         self._blotter = blotter
-        self._journal = MessageJournal(message_journal_file) if message_journal_file is not None else None
+        self._journal = (MessageJournal(message_journal_file, tombstone_limit=tombstone_limit)
+                         if message_journal_file is not None else None)
 
     def send(
         self, recipient: str, topic: str, payload: dict, cycle_id: str = "-", correlation_id: str | None = None,
@@ -104,7 +105,8 @@ class BusClient:
         envelope = Envelope(self.sender, recipient, topic, body, cycle_id, message_id, _now(), attempt)
         if self._journal is not None:
             # The database commit, not the asynchronous Queue feeder, is acceptance.
-            self._journal.enqueue(envelope)
+            if not self._journal.enqueue(envelope):
+                self.note("message.repeated", cycle_id, status="retry", detail=_message_detail(envelope))
         self._ingress.put(envelope.to_dict())
         self.note("message.sent", cycle_id, detail=_message_detail(envelope))
         return message_id
@@ -124,6 +126,7 @@ class BusClient:
             self.note("message.wrong_recipient", envelope.cycle_id, status="error", detail=_message_detail(envelope))
             return None
         if not self.is_pending(envelope):
+            self.note("message.duplicate", envelope.cycle_id, status="skipped", detail=_message_detail(envelope))
             return None
         self.note("message.received", envelope.cycle_id, detail=_message_detail(envelope))
         return envelope
@@ -161,12 +164,17 @@ def _message_detail(envelope: Envelope) -> dict:
 class MessageJournal:
     """SQLite-backed accepted ingress and unacknowledged addressed inboxes.
 
-    Rows are retained as acknowledgement tombstones to suppress stable-ID
-    retries; this optional database grows until managed by the operator.
-    Multiple processes use independent connections and SQLite transactions.
+    The newest ``tombstone_limit`` acknowledgements suppress stable-ID retries;
+    this is a count window, not a duration. Once evicted, an old ID can be
+    accepted and work can repeat. Pending messages are never pruned and can
+    grow without bound. SQLite's allocated file may retain freed pages. Multiple
+    processes use independent connections and SQLite transactions.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, tombstone_limit: int = _DEDUP_LIMIT):
+        if type(tombstone_limit) is not int or tombstone_limit < 1:
+            raise ValueError("tombstone limit must be a positive integer")
+        self.tombstone_limit = tombstone_limit
         path = Path(path).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(str(path), timeout=30)
@@ -176,14 +184,40 @@ class MessageJournal:
         self.connection.execute("CREATE TABLE IF NOT EXISTS messages ("
                                 "message_id TEXT PRIMARY KEY, recipient TEXT NOT NULL, "
                                 "envelope TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0)")
-        self.connection.commit()
+        # Migrate existing journals without discarding unacknowledged rows.
+        # Sequence tracks acknowledgement order, not enqueue order or wall time.
+        with self.connection:
+            self.connection.execute("CREATE TABLE IF NOT EXISTS message_ack_order ("
+                                    "seq INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE NOT NULL)")
+            self.connection.execute(
+                "INSERT OR IGNORE INTO message_ack_order(message_id) "
+                "SELECT message_id FROM messages WHERE acknowledged=1 ORDER BY rowid")
+            self._prune()
+
+    def _prune(self) -> None:
+        self.connection.execute(
+            "DELETE FROM messages WHERE acknowledged=1 AND message_id IN ("
+            "SELECT message_id FROM message_ack_order ORDER BY seq DESC LIMIT -1 OFFSET ?)",
+            (self.tombstone_limit,))
+        self.connection.execute("DELETE FROM message_ack_order WHERE message_id NOT IN "
+                                "(SELECT message_id FROM messages WHERE acknowledged=1)")
 
     def enqueue(self, message: Envelope) -> bool:
         encoded = json.dumps(message.to_dict(), allow_nan=False, separators=(",", ":"))
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             result = self.connection.execute(
                 "INSERT OR IGNORE INTO messages(message_id,recipient,envelope) VALUES (?,?,?)",
                 (message.message_id, message.recipient, encoded))
+            if result.rowcount == 0:
+                row = self.connection.execute("SELECT envelope FROM messages WHERE message_id=?",
+                                              (message.message_id,)).fetchone()
+                stored = Envelope.from_dict(json.loads(row[0]))
+                # created_at is generated anew for each send, not part of the
+                # stable identity; all semantic fields must nevertheless match.
+                if (stored.sender, stored.recipient, stored.topic, stored.payload, stored.cycle_id, stored.attempt) != (
+                        message.sender, message.recipient, message.topic, message.payload, message.cycle_id, message.attempt):
+                    raise ValueError("conflicting envelope for stable message ID")
         return result.rowcount == 1
 
     def ack(self, message_id: str, recipient: str) -> bool:
@@ -191,6 +225,9 @@ class MessageJournal:
             result = self.connection.execute(
                 "UPDATE messages SET acknowledged=1 WHERE message_id=? AND recipient=? AND acknowledged=0",
                 (message_id, recipient))
+            if result.rowcount:
+                self.connection.execute("INSERT INTO message_ack_order(message_id) VALUES (?)", (message_id,))
+                self._prune()
         return result.rowcount == 1
 
     def pending(self) -> list[Envelope]:
@@ -277,12 +314,13 @@ class DedupCache:
 def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, stop_event: Event,
                 *, journal_path: Path | None = None, journal_max_bytes: int = 0,
                 journal_files: int = 0, dedup_path: Path | None = None,
-                message_journal_file: Path | None = None) -> None:
+                message_journal_file: Path | None = None, tombstone_limit: int = _DEDUP_LIMIT) -> None:
     """Route solely by recipient and log routing outcomes; drain on stop."""
     blotter = Blotter(blotter_dir, journal_path=journal_path, journal_max_bytes=journal_max_bytes,
                       journal_files=journal_files)
     seen = DedupCache(dedup_path)
-    durable = MessageJournal(message_journal_file) if message_journal_file is not None else None
+    durable = (MessageJournal(message_journal_file, tombstone_limit=tombstone_limit)
+               if message_journal_file is not None else None)
     delivered: set[str] = set()
     delivered_recent: deque[str] = deque()
 
@@ -316,7 +354,11 @@ def broker_main(ingress: Queue, inboxes: dict[str, Queue], blotter_dir: Path, st
                 continue
             detail = _message_detail(message)
             if durable is not None:
-                durable.enqueue(message)
+                try:
+                    durable.enqueue(message)
+                except ValueError:
+                    _note(blotter, "broker", "broker.conflicting_id", message.cycle_id, "error", detail)
+                    continue
             target = inboxes.get(message.recipient)
             if target is None:
                 # No inbox can accept this address. Keep the unacknowledged row

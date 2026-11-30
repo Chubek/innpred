@@ -101,6 +101,11 @@ class Config:
     backtest_min_training_rows: int = 8
     canonical_output_db: Path | None = None
     coverage_strategy: str = "coverage_first"
+    # Count-limited tombstones suppress stable-ID retries only within this window.
+    message_journal_tombstone_limit: int = 8192
+    # Search at most this many numbered rotations; deleted files cannot be recovered.
+    occupancy_events_rotation_files: int = 5
+    occupancy_events_max_line_bytes: int = 1024 * 1024
 
 
 def _text(value: object, key: str, *, allow_empty: bool = False) -> str:
@@ -478,4 +483,13 @@ def load(path: str | Path, *, once: bool = False) -> Config:
                                              "model.backtest_min_training_rows"),
         canonical_output_db=new_optional_path(paths, "canonical_output_db", "paths"),
         coverage_strategy=coverage_strategy,
+        message_journal_tombstone_limit=_bounded_integer(
+            paths.get("message_journal_tombstone_limit", 8192),
+            "paths.message_journal_tombstone_limit", 1, 1000000),
+        occupancy_events_rotation_files=_bounded_integer(
+            paths.get("occupancy_events_rotation_files", 5),
+            "paths.occupancy_events_rotation_files", 0, 64),
+        occupancy_events_max_line_bytes=_bounded_integer(
+            paths.get("occupancy_events_max_line_bytes", 1024 * 1024),
+            "paths.occupancy_events_max_line_bytes", 1, 16 * 1024 * 1024),
     )

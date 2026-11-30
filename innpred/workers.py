@@ -75,7 +75,11 @@ def _occupancy_poll(config: Config, baseline: dict | None) -> tuple[dict, bool, 
         return snapshot, _changed(baseline, snapshot, config), None
     from .occupancy import read_events
 
-    latest, event_changed, cursor = read_events(events, cursor_file, baseline)
+    latest, event_changed, cursor = read_events(
+        events, cursor_file, baseline,
+        max_bytes=max(1024 * 1024, getattr(config, "occupancy_events_max_line_bytes", 1024 * 1024) + 1),
+        max_line_bytes=getattr(config, "occupancy_events_max_line_bytes", 1024 * 1024),
+        rotation_files=getattr(config, "occupancy_events_rotation_files", 5))
     # A detected event sequence, including a reversal, supplies its latest state.
     if event_changed and latest is not None:
         snapshot = latest
@@ -163,6 +167,25 @@ def _fresh_market(config: Config, horizon: list[str], guest_counts: list[int]) -
     return None
 
 
+def _market_policy_evidence(market: dict) -> dict:
+    """Read B's flat evidence schema from quote transport or provider coverage."""
+    from .sources import POLICY_EVIDENCE_KEYS
+
+    coverage = market.get("coverage", {})
+    for name in ("quotes", "discovery"):
+        stage = coverage.get(name, {})
+        if not isinstance(stage, dict):
+            continue
+        evidence = stage.get("http", stage)
+        if isinstance(evidence, dict) and evidence.get("status") and evidence.get("reason"):
+            return {key: evidence[key] for key in POLICY_EVIDENCE_KEYS if key in evidence}
+        # Do not replace an incomplete quote transport state with an earlier
+        # discovery decision; generic quote errors still need interpretation.
+        if name == "quotes" and "http" in stage:
+            return {}
+    return {}
+
+
 def _scraping_metrics(market: dict, *, cache_hit: bool, elapsed_ms: float) -> dict:
     coverage = market.get("coverage", {})
     discovery = coverage.get("discovery", {})
@@ -190,6 +213,7 @@ def _scraping_metrics(market: dict, *, cache_hit: bool, elapsed_ms: float) -> di
         "rejected_quotes": normalized_rejected + provider_rejected,
         "acquisition_duration_ms": round(elapsed_ms, 2),
         "policy_decisions": market.get("acquisition_policy", {}),
+        **_market_policy_evidence(market),
         "per_night": coverage.get("per_night", {}),
     }
 
@@ -197,10 +221,13 @@ def _scraping_metrics(market: dict, *, cache_hit: bool, elapsed_ms: float) -> di
 def _policy_from_market(market: dict, fallback: dict) -> dict:
     from .refresh import AcquisitionPolicyState
 
+    evidence = _market_policy_evidence(market)
+    if evidence:
+        return {**fallback, **evidence}
     for item in market.get("errors", []):
         code = item.get("code") if isinstance(item, dict) else None
         state = {"rate_limited": "rate_limited", "policy_denied": "unauthorized",
-                 "challenge": "blocked"}.get(code)
+                 "authorization_required": "unauthorized", "challenge": "blocked"}.get(code)
         if state:
             return AcquisitionPolicyState(state, code).as_dict()
     return fallback
@@ -407,6 +434,10 @@ def worker_main(name: str, inbox: Any, ingress: Any, config: Config, blotter_dir
                         "occupancy": latest_state, "signature": signature(latest_state), "force": force,
                         "events_changed": event_changed, "occupancy_cursor": cursor,
                     })]
+                    if cursor is not None:
+                        client.note("occupancy.events", cycle_id, status="ok", detail={
+                            "oversized_lines": cursor.get("oversized_lines", 0),
+                        })
                     status = "ok"
                 elif topic == _STAGE_TOPICS[name]:
                     # Audit can also be requested for failures before a cycle starts.

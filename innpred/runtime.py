@@ -112,12 +112,14 @@ class _Topology:
         self.inboxes = {name: self.ctx.Queue() for name in (*WORKERS, "supervisor")}
         self.stop_event = self.ctx.Event()
         self.bus = BusClient("supervisor", self.ingress, self.inboxes["supervisor"], blotter,
-                             getattr(config, "message_journal_file", None))
+                             getattr(config, "message_journal_file", None),
+                             tombstone_limit=getattr(config, "message_journal_tombstone_limit", 8192))
         self.router = self.ctx.Process(
             name="broker", target=broker_main,
             args=(self.ingress, self.inboxes, config.blotter_dir, self.stop_event),
             kwargs={**journal, "dedup_path": getattr(config, "message_dedup_file", None),
-                    "message_journal_file": getattr(config, "message_journal_file", None)},
+                    "message_journal_file": getattr(config, "message_journal_file", None),
+                    "tombstone_limit": getattr(config, "message_journal_tombstone_limit", 8192)},
         )
         self.workers = {
             name: self.ctx.Process(name=name, target=worker_main,
@@ -315,19 +317,67 @@ def _cache_last_scrape(config: Config) -> Callable[[], float | None]:
 
 
 def _accept_cycle(config: Config, cycle: _Cycle) -> None:
-    """Commit output before advancing the event cursor; failure leaves it replayable.
+    """Record intent, commit output, then advance the event cursor.
 
-    The two durable writes are independent. A crash after output commit but
-    before cursor commit can repeat the event; neither implies exactly-once work.
+    A durable intent lets startup finish the cursor after output acceptance
+    without rerunning workers. A crash before output acceptance still replays
+    the cycle; a crash between independent commits leaves temporary uncertainty.
+    Side effects, broker acknowledgements, output and cursor are not one ACID
+    transaction and may repeat; this is not exactly-once delivery.
     """
     from .commit import commit_cycle
-    from .occupancy import commit_cursor
+    from .occupancy import _valid_cursor, commit_cursor
 
-    commit_cycle(config, cycle.cycle_id)
     cursor = cycle.payload.get("occupancy_cursor")
     cursor_file = getattr(config, "occupancy_events_cursor_file", None)
-    if cursor is not None and cursor_file is not None and not commit_cursor(cursor_file, cursor):
-        raise OSError("occupancy event cursor commit failed")
+    state_file = _state_file(config) if cursor is not None and cursor_file is not None else None
+    intent = state_file.with_name(state_file.name + ".accept.json") if state_file is not None else None
+    if intent is not None:
+        if not _valid_cursor(cursor):
+            raise ValueError("invalid occupancy event cursor")
+        atomic_json(intent, {"version": 1, "cycle_id": cycle.cycle_id, "cursor": cursor})
+    commit_cycle(config, cycle.cycle_id)
+    if intent is not None:
+        if not commit_cursor(cursor_file, cursor):
+            raise OSError("occupancy event cursor commit failed")
+
+
+def _recover_acceptance(config: Config, active: _Cycle | None) -> bool:
+    """Complete a cursor whose same-cycle output commit is already durable."""
+    from .commit import _commit_file
+    from .occupancy import commit_cursor
+
+    state_file = _state_file(config)
+    intent = state_file.with_name(state_file.name + ".accept.json")
+    try:
+        record = read_json(intent)
+    except FileNotFoundError:
+        return False
+    if active is None:
+        # State was durably cleared after the cursor was committed.
+        intent.unlink(missing_ok=True)
+        return False
+    if record.get("version") != 1 or not isinstance(record.get("cycle_id"), str):
+        raise ValueError("invalid cycle acceptance intent")
+    if record["cycle_id"] != active.cycle_id:
+        # The preceding cycle's state was saved before unlinking its intent.
+        intent.unlink(missing_ok=True)
+        return False
+    if record.get("cursor") != active.payload.get("occupancy_cursor"):
+        raise ValueError("invalid cycle acceptance intent")
+    try:
+        committed = read_json(_commit_file(config))
+    except FileNotFoundError:
+        return False
+    if committed.get("cycle_id") != active.cycle_id:
+        return False
+    from .commit import verify_cycle_commit
+    if verify_cycle_commit(config).get("status") != "ok":
+        return False
+    cursor_file = getattr(config, "occupancy_events_cursor_file", None)
+    if cursor_file is None or not commit_cursor(cursor_file, record["cursor"]):
+        raise OSError("occupancy event cursor recovery failed")
+    return True
 
 
 def _supervise(config: Config, stop_deadline: Callable[[], float | None],
@@ -350,6 +400,18 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
     startup_pending = active is None and waiting is None
     last_signature: str | None = saved.get("last_signature")
     baseline: dict | None = active.payload.get("occupancy") if active else None
+    if _recover_acceptance(config, active):
+        last_signature = active.occupancy_signature
+        baseline = active.payload["occupancy"]
+        active = None
+        if waiting is None and saved.get("deferred_once") is None:
+            _clear_state(state_file, checkpoint)
+        else:
+            _save_state(state_file, active=None, waiting=waiting, last_signature=last_signature,
+                        deferred_once=saved.get("deferred_once"), deferred_record=saved.get("deferred_record") or {})
+        state_file.with_name(state_file.name + ".accept.json").unlink(missing_ok=True)
+        if config.once:
+            return 0
     check: _OccupancyCheck | None = None
     status = 0
     deferred_once: str | None = saved.get("deferred_once")
@@ -605,6 +667,7 @@ def _run_topologies(config: Config, stop_deadline: Callable[[], float | None],
                     baseline = active.payload["occupancy"]
                     active = None
                     persist()
+                    state_file.with_name(state_file.name + ".accept.json").unlink(missing_ok=True)
                     bus.ack(notice)
                     if config.once:
                         return status

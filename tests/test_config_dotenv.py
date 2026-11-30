@@ -1,8 +1,10 @@
 """TOML profile validation, defaults and dotenv parsing (offline)."""
 from __future__ import annotations
 
+import json
 import os
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -155,6 +157,9 @@ def test_new_settings_defaults_and_explicit_values(tmp_path: Path):
     assert config.event_journal_retention_days == 0
     assert config.backtest_folds == 5 and config.backtest_min_training_rows == 13
     assert config.coverage_strategy == config.budget_strategy == "coverage_first"
+    assert config.message_journal_tombstone_limit == 8192
+    assert config.occupancy_events_rotation_files == 5
+    assert config.occupancy_events_max_line_bytes == 1048576
 
     config = load(_new_settings_profile(tmp_path, '''
 authorization_confirmed = true
@@ -170,6 +175,9 @@ hook_uid = 1000
 occupancy_events_file = "events.jsonl"
 occupancy_events_cursor_file = "cursor.json"
 message_journal_file = "messages.sqlite3"
+message_journal_tombstone_limit = 10
+occupancy_events_rotation_files = 3
+occupancy_events_max_line_bytes = 2048
 audit_backup_dir = "backups"
 audit_retention_days = 3
 event_journal_retention_days = 4
@@ -190,6 +198,8 @@ backtest_min_training_rows = 10
                            ("message_journal_file", "messages.sqlite3"),
                            ("audit_backup_dir", "backups"), ("canonical_output_db", "canonical.sqlite3")):
         assert getattr(config, attr) == (tmp_path / filename).resolve()
+    assert (config.message_journal_tombstone_limit, config.occupancy_events_rotation_files,
+            config.occupancy_events_max_line_bytes) == (10, 3, 2048)
     assert (config.audit_retention_days, config.event_journal_retention_days) == (3, 4)
     assert (config.backtest_folds, config.backtest_min_training_rows) == (3, 10)
 
@@ -219,6 +229,15 @@ backtest_min_training_rows = 10
     ('[paths]\noccupancy_events_cursor_file = false', "occupancy_events_cursor_file"),
     ('[paths]\noccupancy_events_cursor_file = ""', "occupancy_events_cursor_file"),
     ('[paths]\nmessage_journal_file = 3', "message_journal_file"),
+    ('[paths]\nmessage_journal_tombstone_limit = 0', "message_journal_tombstone_limit"),
+    ('[paths]\nmessage_journal_tombstone_limit = 1000001', "message_journal_tombstone_limit"),
+    ('[paths]\nmessage_journal_tombstone_limit = true', "message_journal_tombstone_limit"),
+    ('[paths]\noccupancy_events_rotation_files = -1', "occupancy_events_rotation_files"),
+    ('[paths]\noccupancy_events_rotation_files = 65', "occupancy_events_rotation_files"),
+    ('[paths]\noccupancy_events_rotation_files = true', "occupancy_events_rotation_files"),
+    ('[paths]\noccupancy_events_max_line_bytes = 0', "occupancy_events_max_line_bytes"),
+    ('[paths]\noccupancy_events_max_line_bytes = 16777217', "occupancy_events_max_line_bytes"),
+    ('[paths]\noccupancy_events_max_line_bytes = false', "occupancy_events_max_line_bytes"),
     ('[paths]\ncanonical_output_db = []', "canonical_output_db"),
     ('[paths]\naudit_backup_dir = 3', "audit_backup_dir"),
     ('[paths]\naudit_retention_days = -1', "audit_retention_days"),
@@ -229,6 +248,152 @@ backtest_min_training_rows = 10
 def test_new_settings_reject_invalid_values(tmp_path: Path, extra: str, message: str):
     with pytest.raises(ValueError, match=message):
         load(_new_settings_profile(tmp_path, extra + "\n"))
+
+
+def test_hook_settings_reach_both_real_call_sites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from innpred import hooks
+    from innpred.sources import _read_feed
+    from innpred.workers import _read_occupancy
+
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import json, os, socket\n"
+        "s = socket.socket()\ns.close()\n"
+        "open('allowed/result', 'w').write(os.environ['INNPRED_HOOK_TEST'])\n"
+        "print(json.dumps({'reservations': 2, 'occupied_rooms': 1, 'empty_rooms': 3, "
+        "'source': {}, 'properties': [], 'quotes': [], 'coverage': {}}))\n")
+    (tmp_path / "allowed").mkdir()
+    monkeypatch.setenv("INNPRED_HOOK_TEST", "forwarded")
+    profile = write_profile(
+        tmp_path / "hooks.toml",
+        source={"provider": "script", "provider_script": "hook.py", "hook_sandbox": False,
+                "hook_allowed_site_packages": ["custom_package"], "hook_network": True},
+        paths={"logistics_script": "hook.py", "hook_writable_paths": ["allowed"]},
+    )
+    config = load(profile)
+    # Real interpreter invocation exercises both actual call sites. Unsandboxed
+    # hooks inherit this environment; sandboxed hooks do not.
+    assert _read_occupancy(config)["reservations"] == 2
+    assert (tmp_path / "allowed/result").read_text() == "forwarded"
+    (tmp_path / "allowed/result").unlink()
+    assert _read_feed(config)["quotes"] == []
+    assert (tmp_path / "allowed/result").read_text() == "forwarded"
+
+    # Now exercise each forwarded containment option through the real runner.
+    script.write_text("import json, socket\ns = socket.socket()\ns.close()\n"
+                      "open('allowed/result', 'w').write('ok')\n"
+                      "print(json.dumps({'reservations': 2, 'occupied_rooms': 1, 'empty_rooms': 3, "
+                      "'source': {}, 'properties': [], 'quotes': [], 'coverage': {}}))\n")
+    sandbox = replace(config, hook_sandbox=True)
+    assert _read_occupancy(sandbox)["reservations"] == 2
+    assert _read_feed(sandbox)["quotes"] == []
+    from innpred.hooks import HookError
+    site_dir = tmp_path / "site-packages"
+    site_dir.mkdir()
+    (site_dir / "custom_package.py").write_text("value = 42\n")
+    monkeypatch.setattr(hooks.site, "getsitepackages", lambda: [str(site_dir)])
+    monkeypatch.setattr(hooks.site, "getusersitepackages", lambda: str(site_dir))
+    script.write_text("import json, custom_package\n"
+                      "print(json.dumps({'reservations': custom_package.value, 'occupied_rooms': 1, "
+                      "'empty_rooms': 3, 'source': {}, 'properties': [], 'quotes': [], 'coverage': {}}))\n")
+    assert _read_occupancy(sandbox)["reservations"] == 42
+    assert _read_feed(sandbox)["reservations"] == 42
+    for call in (_read_occupancy, _read_feed):
+        with pytest.raises(HookError, match="No module named"):
+            call(replace(sandbox, hook_allowed_site_packages=()))
+
+    script.write_text("import json, socket\ns = socket.socket()\ns.close()\n"
+                      "open('allowed/result', 'w').write('ok')\n"
+                      "print(json.dumps({'reservations': 2, 'occupied_rooms': 1, 'empty_rooms': 3, "
+                      "'source': {}, 'properties': [], 'quotes': [], 'coverage': {}}))\n")
+    for call in (_read_occupancy, _read_feed):
+        with pytest.raises(HookError, match="disabled"):
+            call(replace(sandbox, hook_network=False))
+        with pytest.raises(HookError, match="write outside allowed paths"):
+            call(replace(sandbox, hook_writable_paths=()))
+        # UID combined with the unsandboxed mode must fail closed rather than
+        # being silently dropped at either call site (no privilege change).
+        with pytest.raises(HookError, match="uid requires hook sandbox"):
+            call(replace(config, hook_uid=1234))
+
+
+def test_archive_key_includes_each_normalized_conversion_provenance_field(tmp_path: Path):
+    from innpred.cache import MarketCache
+    from innpred.market import normalize_market
+    from innpred.sources import discover, fetch_quotes
+
+    now = datetime.now(timezone.utc).isoformat()
+    feed = {
+        "source": {"property_id": "own", "property_type": "Hotel", "latitude": 40.0, "longitude": -73.0},
+        "properties": [{"property_id": "p1", "name": "One", "property_type": "Hotel",
+                        "latitude": 40.0, "longitude": -73.0, "max_guests": 2}],
+        "quotes": [{"property_id": "p1", "date": "2030-01-01", "guests": 2, "currency": "EUR",
+                    "price": 100, "available": True, "max_guests": 2, "retrieved_at": now}],
+    }
+    write_json(tmp_path / "feed.json", feed)
+    profile = write_profile(tmp_path / "conversion.toml",
+        source={"provider": "file", "provider_file": "feed.json", "property_type": "Hotel", "currency": "USD",
+                "latitude": 40.0, "longitude": -73.0},
+        forecast={"start_date": "2030-01-01", "nights": 1, "guests": 2})
+    config = replace(load(profile), convert_currencies=True, currency_conversions=({
+        "from": "EUR", "to": "USD", "rate": 1.2, "as_of": now, "source": "rate-source"},))
+    discovery = discover(config)
+    result = fetch_quotes(config, discovery, ["2030-01-01"], [2])
+    market = normalize_market(discovery, result, config, ["2030-01-01"], [2], {})
+    assert len(market["quotes"]) == 1
+    quote = market["quotes"][0]
+    assert quote["converted"] is True and quote["original_currency"] == "EUR"
+    assert quote["original_amount"] == 100 and quote["conversion_rate"] == 1.2
+    assert quote["conversion_as_of"] == now and quote["conversion_source"] == "rate-source"
+    # Keep the converted amount/identity fixed: each altered field must yield a
+    # distinct archive observation, even if all other semantic fields coincide.
+    variants = [{}, {"converted": False}, {"original_amount": 101}, {"original_currency": "GBP"},
+                {"conversion_rate": 1.3}, {"conversion_as_of": "2020-01-01T00:00:00+00:00"},
+                {"conversion_source": "other"}]
+    with MarketCache(tmp_path / "archive.sqlite3") as cache:
+        cache.write_cycle("cycle", {"quotes": [{**quote, **variant} for variant in variants]})
+        assert cache.connection.execute("SELECT count(*) FROM observations").fetchone()[0] == len(variants)
+        assert cache.connection.execute("SELECT count(*) FROM cycle_observations").fetchone()[0] == len(variants)
+
+
+def test_live_discovery_diagnostics_include_attestation_and_evidence(tmp_path: Path):
+    from innpred.sources import discover
+
+    profile = write_profile(tmp_path / "live.toml", source=_booking_source(
+        authorization_confirmed=False, live_evidence_level="authorized_capture"))
+    config = load(profile)
+    calls = []
+    result = discover(config, lambda url: calls.append(url))
+    assert calls == []
+    assert result["errors"][0]["code"] == "authorization_required"
+    evidence = result["coverage"]["http"]
+    assert evidence["authorization_confirmed"] is False
+    assert evidence["live_evidence_level"] == "authorized_capture"
+
+
+def test_supervisor_passes_attestation_to_refresh_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from innpred import runtime
+    from innpred.refresh import RefreshGate
+
+    profile = write_profile(tmp_path / "gate.toml", source=_booking_source(authorization_confirmed=True),
+                            paths={"blotter_dir": "blotter"})
+    config = load(profile)
+    seen = []
+
+    class ObservedGate(RefreshGate):
+        def __init__(self, path, minimum_seconds, *, authorization_confirmed=None, **kwargs):
+            super().__init__(path, minimum_seconds, authorization_confirmed=authorization_confirmed, **kwargs)
+            seen.append(self)
+
+    def stop_before_workers(config, stop_deadline, gate):
+        assert gate is seen[0]
+        assert gate.due(now=1000).policy_state().as_dict()["authorization_confirmed"] is True
+        return 0
+
+    monkeypatch.setattr(runtime, "RefreshGate", ObservedGate)
+    monkeypatch.setattr(runtime, "_supervise", stop_before_workers)
+    assert runtime.run(config) == 0
+    assert len(seen) == 1
 
 
 def test_dotenv_literal_values_and_no_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

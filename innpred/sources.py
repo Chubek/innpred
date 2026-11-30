@@ -28,6 +28,25 @@ _PLACEHOLDERS = {"checkin", "checkout", "guests", "page", "offset"}
 _CURRENCY = re.compile(r"[A-Z]{3}\Z")
 _LOCALE_SUFFIX = re.compile(r"\.[a-z]{2,3}(?:-[a-z]{2,4})?\.html$", re.I)
 
+# Flat evidence schema shared with market normalization and worker diagnostics:
+# status, reason, allowed, authorization_confirmed, live_evidence_level,
+# robots_verified, robots_rule, robots_user_agent, robots_matched_agents,
+# crawl_delay, retry_after_header, retry_after_seconds. Declarations are not proof.
+POLICY_EVIDENCE_KEYS = (
+    "status", "reason", "allowed", "authorization_confirmed", "live_evidence_level",
+    "robots_verified", "robots_rule", "robots_user_agent", "robots_matched_agents",
+    "crawl_delay", "retry_after_header", "retry_after_seconds",
+)
+
+
+def _offline_policy() -> dict:
+    # File/script content does not establish live access, even if configured so.
+    return {"status": "permitted", "reason": "offline_provider", "allowed": True,
+            "authorization_confirmed": False, "live_evidence_level": "synthetic_only",
+            "robots_verified": False, "robots_rule": None, "robots_user_agent": None,
+            "robots_matched_agents": [], "crawl_delay": None,
+            "retry_after_header": None, "retry_after_seconds": None}
+
 
 def currency_code(value: object) -> str | None:
     """Normalize a three-letter currency tag without inferring or converting currencies."""
@@ -294,7 +313,8 @@ def _http_coverage(client: PublicHTTP) -> dict:
             "budget_exhausted": client.request_count >= client.config.max_requests,
             "blocked": client.blocked, "next_request_at": client.wait_until,
             "authorization_confirmed": getattr(client, "authorization_confirmed", False),
-            "live_evidence_level": getattr(client, "live_evidence_level", "synthetic_only")}
+            "live_evidence_level": getattr(client, "live_evidence_level", "synthetic_only"),
+            **getattr(client, "policy_state", lambda: {})()}
 
 
 @contextmanager
@@ -542,6 +562,8 @@ def discover(config: Config, fetch: Fetch | None = None) -> dict:
             raise ValueError(f"unsupported provider {config.provider!r}")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["errors"].append({"stage": "discovery", "error": str(exc)})
+    if config.provider in _OFFLINE:
+        result["coverage"].update(_offline_policy())
     result["coverage"]["candidate_count"] = len(result["candidates"])
     if result["errors"]:
         result["coverage"]["complete"] = False
@@ -864,7 +886,15 @@ def _booking_quotes_client(config: Config, discovery: dict, result: dict,
         if client.request_count >= config.max_requests:
             night["budget_omissions"] = len(queues[day])
     coverage["_observed_by_day"] = {day: sorted(ids) for day, ids in observed_by_day.items()}
-    coverage.update(complete=False, http=_http_coverage(client), quotes_rejected=dict(rejected),
+    http = _http_coverage(client)
+    previous = discovery.get("coverage", {}).get("http", {})
+    # A fresh quote client may never request anything (e.g. discovery failed or
+    # found no candidates). Its initial state must not erase discovery evidence.
+    if http.get("reason") == "not_checked" and isinstance(previous, dict):
+        http.update({key: previous[key] for key in POLICY_EVIDENCE_KEYS if key in previous})
+    for night in per_night.values():
+        night.update({key: http[key] for key in POLICY_EVIDENCE_KEYS if key in http})
+    coverage.update(complete=False, http=http, quotes_rejected=dict(rejected),
                     budget_strategy=config.budget_strategy)
     result["fetched_urls"] = client.fetched_urls
 
@@ -922,12 +952,18 @@ def fetch_quotes(config: Config, discovery: dict, horizon: list[str], guest_coun
             raise ValueError(f"unsupported provider {config.provider!r}")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["errors"].append({"stage": "quotes", "error": str(exc)})
+    if config.provider in _OFFLINE:
+        result["coverage"].update(_offline_policy())
     unique = {quote_key(quote): quote for quote in result["quotes"]}
     result["coverage"].update(quote_count=len(unique), duplicate_quotes=len(result["quotes"]) - len(unique),
                               nights_requested=len(stays),
                               nights_priced=len({q["date"] for q in unique.values() if q["available"] and q["price"] is not None}))
     result["quotes"] = list(unique.values())
     _summarize_nights(config, discovery, result, stays)
+    evidence = (result["coverage"] if config.provider in _OFFLINE else
+                result["coverage"].get("http", discovery.get("coverage", {}).get("http", {})))
+    for night in result["coverage"]["per_night"].values():
+        night.update({key: evidence[key] for key in POLICY_EVIDENCE_KEYS if key in evidence})
     if result["errors"]:
         result["coverage"]["complete"] = False
     return result

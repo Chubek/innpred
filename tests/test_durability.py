@@ -124,7 +124,7 @@ def test_event_cursor_advances_only_after_cycle_commit(tmp_path: Path, monkeypat
     cursor_file = tmp_path / "cursor.json"
     cursor = {"version": 1, "device": 1, "inode": 2, "offset": 3, "anchor": "0" * 64}
     cycle = _Cycle("c1", {"occupancy_cursor": cursor}, "sig")
-    config = SimpleNamespace(occupancy_events_cursor_file=cursor_file)
+    config = SimpleNamespace(occupancy_events_cursor_file=cursor_file, cycle_state_file=tmp_path / "state.json")
     def fail(*args):
         raise OSError("commit failed")
     monkeypatch.setattr(commit, "commit_cycle", fail)
@@ -161,6 +161,52 @@ def test_message_journal_enqueue_replay_and_recipient_ack(tmp_path: Path):
     assert journal.pending() == []
     assert not journal.enqueue(first)  # acknowledged tombstone suppresses retries
     journal.close()
+
+
+def test_journal_count_window_ack_order_and_conflicting_ids(tmp_path: Path):
+    path = tmp_path / "journal.sqlite3"
+    messages = [Envelope("a", "b", "work", {"n": n}, "cycle", str(n), "now") for n in range(4)]
+    journal = MessageJournal(path, tombstone_limit=2)
+    for message in messages:
+        assert journal.enqueue(message)
+    # Acknowledgement order differs from enqueue order; pending is never pruned.
+    for index in (2, 0, 1):
+        assert journal.ack(str(index), "b")
+    assert [row.message_id for row in journal.pending()] == ["3"]
+    assert not journal.enqueue(messages[0])
+    assert journal.enqueue(messages[2])  # expired suppression window
+    with pytest.raises(ValueError, match="conflicting envelope"):
+        journal.enqueue(Envelope("a", "b", "work", {"n": 99}, "cycle", "0", "later"))
+    journal.close()
+    journal = MessageJournal(path, tombstone_limit=2)
+    assert {row.message_id for row in journal.pending()} == {"2", "3"}
+    assert journal.connection.execute("SELECT COUNT(*) FROM messages WHERE acknowledged=1").fetchone()[0] == 2
+    journal.close()
+
+
+def test_acceptance_recovers_cursor_without_recommitting_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from innpred import commit, occupancy
+    from innpred.runtime import _recover_acceptance
+
+    state = tmp_path / "state.json"
+    cursor_file = tmp_path / "cursor.json"
+    cursor = {"version": 1, "device": 1, "inode": 2, "offset": 3, "anchor": "0" * 64}
+    cycle = _Cycle("c1", {"occupancy_cursor": cursor, "occupancy": {}}, "sig")
+    config = SimpleNamespace(cycle_state_file=state, occupancy_events_cursor_file=cursor_file,
+                             cycle_commit_file=tmp_path / "commit.json", audit_file=tmp_path / "audit.json")
+    monkeypatch.setattr(commit, "commit_cycle", lambda *_: write_json(config.cycle_commit_file, {"cycle_id": "c1"}))
+    actual = occupancy.commit_cursor
+    monkeypatch.setattr(occupancy, "commit_cursor", lambda *_: False)
+    with pytest.raises(OSError, match="cursor commit"):
+        _accept_cycle(config, cycle)
+    assert not cursor_file.exists()
+    assert state.with_name(state.name + ".accept.json").exists()
+    monkeypatch.setattr(occupancy, "commit_cursor", actual)
+    monkeypatch.setattr(commit, "verify_cycle_commit", lambda *_: {"status": "ok"})
+    assert _recover_acceptance(config, cycle)
+    assert json.loads(cursor_file.read_text()) == cursor
+    assert _recover_acceptance(config, cycle)  # recovery is idempotent
 
 
 def test_message_journal_replays_even_if_dedup_already_recorded(tmp_path: Path):

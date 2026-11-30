@@ -260,3 +260,6 @@ def test_expanding_window_backtest_is_available(tmp_path: Path, cli_env: dict[st
     report = json.loads(completed.stdout)
     assert report["status"] == "ok" and report["folds"] and report["evaluated_rows"] > 0
     assert "median_mae_log_ratio" in report
+    assert report["feature_provenance"]["eligible_rows"] == report["dated_rows"] == 12
+    assert report["feature_provenance"]["excluded_rows"] == 0
+    assert not any(report["feature_provenance_exclusions"].values())

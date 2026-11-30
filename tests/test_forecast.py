@@ -46,6 +46,8 @@ def _history(tmp_path: Path, rows: int = 12) -> Path:
         records.append({
             "date": (start + timedelta(days=index)).isoformat(),
             "decision_date": (start + timedelta(days=index)).isoformat(), "offset": 0,
+            "occupancy_as_of": (start + timedelta(days=index - 1)).isoformat(),
+            "market_as_of": (start + timedelta(days=index - 1)).isoformat(),
             "currency": "USD",
             "market_median": median, "actual_price": median * (1.0 + 0.01 * (index % 3 - 1)),
             "guests": 2, "reservations": 10 + index, "occupied_rooms": 15 + index,
@@ -162,6 +164,8 @@ def test_validation_splits_on_decision_date_not_stay_date(tmp_path: Path):
         records.append({
             "date": stay.isoformat(),
             "decision_date": (start + timedelta(days=index)).isoformat(),
+            "occupancy_as_of": (start + timedelta(days=index - 1)).isoformat(),
+            "market_as_of": (start + timedelta(days=index - 1)).isoformat(),
             "currency": "USD", "market_median": median, "actual_price": median * 1.02,
             "features": [1.0, 0.2, 0.1, 0.2, 0.1, 0.0, 0.0, 0.3, 0.1, 0.2],
         })
@@ -232,6 +236,8 @@ def test_validation_reports_clamp_aware_and_baseline_errors(tmp_path: Path):
         day = (start + timedelta(days=index)).isoformat()
         records.append({
             "date": day, "decision_date": day, "currency": "USD",
+            "occupancy_as_of": (start + timedelta(days=index - 1)).isoformat(),
+            "market_as_of": (start + timedelta(days=index - 1)).isoformat(),
             "market_median": 100.0, "actual_price": 100.0 * math.exp(1.0),
             "features": features,
         })
@@ -253,6 +259,7 @@ def test_validation_reports_clamp_aware_and_baseline_errors(tmp_path: Path):
 
 def test_history_exclusions_are_counted(tmp_path: Path):
     valid = {"date": "2025-01-01", "decision_date": "2025-01-01", "currency": "USD",
+             "occupancy_as_of": "2024-12-31", "market_as_of": "2024-12-31",
              "market_median": 100.0, "actual_price": 101.0,
              "features": [1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
     rows = [
@@ -286,6 +293,7 @@ def test_validation_failure_reasons_are_explicit(tmp_path: Path):
     for index in range(12):
         day = (start + timedelta(days=index)).isoformat()
         shared.append({"date": day, "decision_date": "2025-01-01", "currency": "USD",
+                       "occupancy_as_of": "2024-12-31", "market_as_of": "2024-12-31",
                        "market_median": 100.0 + index, "actual_price": 102.0 + index,
                        "features": [1.0, 0.1, 0.1, 0.2, 0.1, 0.0, 0.0, 0.3, 0.1, 0.2]})
     history = write_json(tmp_path / "shared.json", {"rows": shared})
@@ -358,12 +366,16 @@ def test_backtest_configured_folds_ordering_and_diagnostics(tmp_path: Path):
     records = [{"date": (start + timedelta(days=i)).isoformat(),
                 "decision_date": (start + timedelta(days=i)).isoformat(),
                 "currency": "USD", "market_median": 100.0,
+                "occupancy_as_of": (start + timedelta(days=i - 1)).isoformat(),
+                "market_as_of": (start + timedelta(days=i - 1)).isoformat(),
                 "actual_price": 100.0 * math.exp(1.0), "features": features}
                for i in range(12)]
     # This earlier decision is not a completed training outcome in either fold.
     records[0]["date"] = "2025-12-31"
     # Shared decision dates must not be split across folds.
     records[9]["decision_date"] = records[8]["decision_date"]
+    records[9]["occupancy_as_of"] = records[8]["occupancy_as_of"]
+    records[9]["market_as_of"] = records[8]["market_as_of"]
     history = write_json(tmp_path / "history.json", {"rows": records})
     config = load(_profile(tmp_path, history=history, min_rows=8, l2=0.1,
                            backtest_folds=2, backtest_min_rows=3))
@@ -394,6 +406,7 @@ def test_backtest_configured_folds_ordering_and_diagnostics(tmp_path: Path):
 def test_backtest_exclusions_and_unavailability(tmp_path: Path):
     features = [1.0] + [0.0] * (len(FEATURE_NAMES) - 1)
     valid = {"date": "2025-01-01", "decision_date": "2025-01-01", "currency": "USD",
+             "occupancy_as_of": "2024-12-31", "market_as_of": "2024-12-31",
              "market_median": 100.0, "actual_price": 100.0, "features": features}
     rows = [valid, {**valid, "decision_date": None}, {**valid, "decision_date": "invalid"},
             {**valid, "decision_date": "2025-01-02"}, {**valid, "actual_price": None},
@@ -412,6 +425,57 @@ def test_backtest_exclusions_and_unavailability(tmp_path: Path):
 
     config = load(_profile(tmp_path, history=history, backtest_min_rows=1))
     assert backtest(config)["reason"] == "no_decisions_after_training_stays"
+
+
+def test_feature_provenance_is_checked_for_fit_and_evaluations(tmp_path: Path):
+    history = _history(tmp_path, rows=18)
+    payload = json.loads(history.read_text())
+    rows = payload["rows"]
+    rows[0].pop("occupancy_as_of")
+    rows[1]["market_as_of"] = "not-a-timestamp"
+    rows[2]["occupancy_as_of"] = rows[2]["decision_date"]  # end of same UTC day
+    rows[3]["market_as_of"] = rows[3]["decision_date"] + "T00:00:00Z"
+    rows[4]["market_as_of"] = "2025-06-05T01:00:00+02:00"  # before UTC cutoff
+    rows[5]["occupancy_as_of"] = "2025-06-05T23:00:00-02:00"  # after UTC cutoff
+    rows[6]["market_as_of"] = "2025-06-06T12:00:00"  # ambiguous timezone
+    rows[7].pop("market_as_of")
+    rows[7].pop("occupancy_as_of")
+    write_json(history, payload)
+    config = load(_profile(tmp_path, history=history, min_rows=3, backtest_min_rows=3))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    report = backtest(config)
+    expected = {"occupancy_as_of_missing": 2, "occupancy_as_of_invalid": 0,
+                "occupancy_as_of_unverifiable_decision": 0,
+                "occupancy_as_of_not_before_decision": 2, "market_as_of_missing": 1,
+                "market_as_of_invalid": 2, "market_as_of_unverifiable_decision": 0,
+                "market_as_of_not_before_decision": 1,
+                "eligible_rows": 11, "excluded_rows": 7}
+    assert model["training_rows"] == 18  # retained but explicitly labelled in final fit
+    assert model["feature_provenance"] == expected
+    assert report["feature_provenance"] == expected
+    assert report["dated_rows"] == 11
+    assert report["feature_provenance_exclusions"]["occupancy_as_of_missing"] == 2
+    assert model["validation_status"] == "ok"
+    assert model["validation"]["feature_provenance_exclusions"]["market_as_of_invalid"] == 2
+    assert report["status"] == "ok"
+    for fold in report["folds"]:
+        assert fold["training_stay_date_max"] < fold["first_decision"]
+
+
+def test_feature_provenance_missing_prevents_validation_not_prediction(tmp_path: Path):
+    history = _history(tmp_path)
+    payload = json.loads(history.read_text())
+    for row in payload["rows"]:
+        row.pop("occupancy_as_of")
+    write_json(history, payload)
+    config = load(_profile(tmp_path, history=history, min_rows=3))
+    model = build_model(config, _market([100.0]), {}, [], [])
+    report = backtest(config)
+    assert model["training_rows"] == 12
+    assert model["feature_provenance"]["excluded_rows"] == 12
+    assert model["validation_status"] == "unavailable"
+    assert report["dated_rows"] == 0
+    assert report["reason"] == "insufficient_dated_history"
 
 
 def test_backtest_singular_fit_is_reported(tmp_path: Path):

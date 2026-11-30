@@ -85,6 +85,7 @@ def test_budget_and_oversized_line_recovery(tmp_path):
     for _ in range(20):
         state, changed, proposal = poll(events, cursor, max_bytes=100)
         assert commit_cursor(cursor, proposal)
+        assert proposal["oversized_lines"] == 1
         if changed:
             assert state == OTHER
             seen = True
@@ -100,6 +101,52 @@ def test_budget_boundary_preserves_valid_record(tmp_path):
     assert proposal["offset"] == len(line(BASE))
     assert commit_cursor(cursor, proposal)
     assert poll(events, cursor, max_bytes=len(line(BASE)) + 10)[:2] == (OTHER, True)
+
+
+def test_retained_rotations_recover_unread_records_in_order(tmp_path):
+    events, cursor = tmp_path / "events", tmp_path / "cursor"
+    events.write_bytes(line(BASE))
+    assert commit_cursor(cursor, poll(events, cursor)[2])
+    with events.open("ab") as stream:
+        stream.write(line(OTHER))
+    events.rename(tmp_path / "events.2")
+    (tmp_path / "events.1").write_bytes(line(BASE))
+    events.write_bytes(line(BASE))
+    latest, changed, proposal = poll(events, cursor)
+    assert latest == BASE and changed  # reversal occurred across retained files
+    assert proposal["inode"] == events.stat().st_ino
+    assert poll(events, cursor) == (latest, changed, proposal)
+    assert commit_cursor(cursor, proposal)
+    assert poll(events, cursor) == (BASE, False, proposal)
+
+
+def test_rotation_budget_cursor_resumes_old_inode(tmp_path):
+    events, cursor = tmp_path / "events", tmp_path / "cursor"
+    events.write_bytes(line(BASE))
+    assert commit_cursor(cursor, poll(events, cursor)[2])
+    with events.open("ab") as stream:
+        stream.write(line(OTHER) * 3)
+    events.rename(tmp_path / "events.1")
+    events.write_bytes(line(BASE))
+    latest, changed, proposal = poll(events, cursor, max_bytes=len(line(OTHER)))
+    assert latest == OTHER and changed
+    assert proposal["inode"] == (tmp_path / "events.1").stat().st_ino
+    assert commit_cursor(cursor, proposal)
+    latest, changed, proposal = poll(events, cursor, max_bytes=1024)
+    assert latest == BASE and changed
+    assert proposal["inode"] == events.stat().st_ino
+
+
+def test_separate_line_limit_and_active_partial(tmp_path):
+    events, cursor = tmp_path / "events", tmp_path / "cursor"
+    events.write_bytes(b"x" * 150 + b"\n" + line(OTHER)[:-1])
+    latest, changed, proposal = poll(events, cursor, max_bytes=1024, max_line_bytes=100)
+    assert latest == BASE and not changed and proposal["oversized_lines"] == 1
+    assert commit_cursor(cursor, proposal)
+    with events.open("ab") as stream:
+        stream.write(b"\n")
+    latest, changed, proposal = poll(events, cursor, max_bytes=1024, max_line_bytes=100)
+    assert latest == OTHER and changed and proposal["oversized_lines"] == 1
 
 
 def test_no_write_until_commit_and_never_writes_journal(tmp_path):

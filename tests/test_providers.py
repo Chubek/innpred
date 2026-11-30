@@ -129,6 +129,11 @@ def test_file_provider_and_market_filters_without_network(tmp_path: Path):
     assert rejected["invalid_candidate"] == 2
     assert rejected["not_a_comparable_property"] == 1
     assert market["coverage"]["fetched_urls"] == []
+    for coverage in (discovery["coverage"], quotes["coverage"], *quotes["coverage"]["per_night"].values(),
+                     *market["coverage"]["per_night"].values()):
+        assert coverage["live_evidence_level"] == "synthetic_only"
+        assert coverage["authorization_confirmed"] is False
+        assert coverage["robots_verified"] is False
 
 
 def test_script_provider_with_injected_fetch_never_used(tmp_path: Path):
@@ -150,6 +155,11 @@ def test_script_provider_with_injected_fetch_never_used(tmp_path: Path):
     discovery = discover(config, forbidden_fetch)
     assert {candidate["property_id"] for candidate in discovery["candidates"]} == {"p1", "p2"}
     assert discovery["fetched_urls"] == []
+    quotes = fetch_quotes(config, discovery, ["2030-06-14"], [2], forbidden_fetch)
+    for coverage in (discovery["coverage"], quotes["coverage"], quotes["coverage"]["per_night"]["2030-06-14"]):
+        assert coverage["live_evidence_level"] == "synthetic_only"
+        assert coverage["authorization_confirmed"] is False
+        assert coverage["reason"] == "offline_provider"
 
     script.write_text("raise SystemExit(3)\n", encoding="utf-8")
     failed = discover(config, forbidden_fetch)
@@ -303,6 +313,12 @@ def test_robots_failure_is_fail_closed(tmp_path: Path, robots: str):
     assert result["candidates"] == []
     assert result["errors"]
     assert all(url == "https://www.booking.com/robots.txt" for url in requested)
+    quotes = fetch_quotes(config, result, ["2030-06-14", "2030-06-15"], [2, 3], fetch)
+    discovery_policy = result["coverage"]["http"]
+    assert quotes["coverage"]["http"]["reason"] == discovery_policy["reason"]
+    assert all(night["reason"] == discovery_policy["reason"]
+               for night in quotes["coverage"]["per_night"].values())
+    assert all(night["unknown_availability"] == 0 for night in quotes["coverage"]["per_night"].values())
 
 
 def test_representative_dates_include_later_only_property_and_registry(tmp_path: Path):

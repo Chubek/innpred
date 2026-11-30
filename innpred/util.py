@@ -55,6 +55,7 @@ def atomic_batch(updates: dict, manifest: Path) -> dict:
     recover_batch(manifest)
     transaction = uuid4().hex
     files = []
+    manifest_written = False
     try:
         for target, data in updates.items():
             target = Path(target)
@@ -72,12 +73,16 @@ def atomic_batch(updates: dict, manifest: Path) -> dict:
             digest = hashlib.sha256(Path(staged).read_bytes()).hexdigest()
             files.append({"target": str(target), "staged": staged, "sha256": digest})
         atomic_json(manifest, {"version": 1, "transaction": transaction, "files": files})
+        manifest_written = True
         for entry in files:
             _fsync_dir(Path(entry["staged"]).parent)
         return recover_batch(manifest)
     except BaseException:
-        for entry in files:
-            Path(entry["staged"]).unlink(missing_ok=True)
+        # Once the manifest exists its staged files are recovery data, not
+        # temporaries to discard on an interrupted rename or fsync.
+        if not manifest_written and not manifest.exists():
+            for entry in files:
+                Path(entry["staged"]).unlink(missing_ok=True)
         raise
 
 

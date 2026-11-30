@@ -43,11 +43,28 @@ def _object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _privacy_indicator(value: str) -> bool:
+    """Screen common encoded indicators as well as literal text, with bounded decoding.
+
+    This deliberately over-rejects some benign text and cannot detect every secret
+    or personal datum. Input has already been bounded by MAX_CAPTURE_BYTES.
+    """
+    for _ in range(4):
+        if _PRIVATE.search(value):
+            return True
+        decoded = unquote(html.unescape(value))
+        if decoded == value:
+            break
+        value = decoded
+    return bool(_PRIVATE.search(value))
+
+
 def load_capture(path: str | Path) -> dict:
     """Load one JSON envelope, rejecting ambiguous metadata and suspect content.
 
-    No body or authorization tag is included in verification output. The origin is
-    a bare HTTP(S) origin, not a URL containing a path, query, credentials or fragment.
+    The per-capture ``sanitized: true`` is an explicit operator attestation, not
+    proof of sanitization. No body or authorization tag is included in output.
+    The origin is a bare HTTP(S) origin without path, query or credentials.
     """
     path = Path(path)
     with path.open("rb") as stream:
@@ -74,7 +91,7 @@ def load_capture(path: str | Path) -> dict:
         raise ValueError("invalid origin") from exc
     tag = capture["authorization_tag"]
     if (not isinstance(tag, str) or not tag.strip() or len(tag) > 256
-            or any(ord(c) < 32 or ord(c) == 127 for c in tag) or _PRIVATE.search(tag)):
+            or any(ord(c) < 32 or ord(c) == 127 for c in tag)):
         raise ValueError("invalid authorization tag")
     timestamp = capture["capture_time"]
     try:
@@ -86,14 +103,17 @@ def load_capture(path: str | Path) -> dict:
     except ValueError as exc:
         raise ValueError("capture_time must be a timezone-aware ISO timestamp") from exc
     if capture["sanitized"] is not True:
-        raise ValueError("sanitized must be true")
+        raise ValueError("sanitized must be true: explicit operator sanitization attestation required")
     if not isinstance(capture["page_kind"], str) or capture["page_kind"] not in _KINDS:
         raise ValueError("page_kind must be property or search")
     body = capture["body"]
     if not isinstance(body, str) or not body.strip() or "\x00" in body:
         raise ValueError("body must be nonempty text")
-    if _PRIVATE.search(unquote(html.unescape(body))):
-        raise ValueError("body contains private, credential or session data indicators")
+    # Screen every string-valued metadata field too, not just the page body.
+    # Schema/type errors above are generic and never echo potentially private data.
+    for field in ("origin", "authorization_tag", "capture_time", "page_kind", "body"):
+        if _privacy_indicator(capture[field]):
+            raise ValueError(f"{field} contains private, credential or session data indicators")
     return capture
 
 
@@ -103,7 +123,8 @@ def verify_captures(directory: str | Path | None) -> dict:
         return {"status": "missing", "reason": "source.compatibility_capture_dir is not configured",
                 "authorized_captures": {"accepted": 0, "rejected": 0, "representations": [], "files": []},
                 "synthetic_fixtures": {"inspected": False, "representations": []},
-                "evidence_note": "No live compatibility is established; authorization and sanitization are operator attestations."}
+                "evidence_note": "No live compatibility is established; authorization and sanitization are operator attestations. "
+                                 "The conservative privacy screen cannot prove complete sanitization."}
     root = Path(directory)
     if not root.is_dir():
         raise ValueError("source.compatibility_capture_dir must be an existing directory")
@@ -141,4 +162,5 @@ def verify_captures(directory: str | Path | None) -> dict:
                                     "representations": sorted(representations), "files": files},
             "synthetic_fixtures": {"inspected": False, "representations": []},
             "evidence_note": "Only supplied captures were inspected; no live compatibility is established. "
-                             "Authorization and sanitization are operator attestations, not independently verified."}
+                             "Authorization and sanitization are operator attestations, not independently verified. "
+                             "The conservative privacy screen cannot prove complete sanitization."}

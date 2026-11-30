@@ -29,10 +29,10 @@ clean:
 	rm -rf *.egg-info
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 	rm -f forecast.json audit.json model.json blotter.mmap blotter.lock
-	rm -f refresh-state.json* cycle-state.json* cycle-commit.json* events.jsonl* *.pending.json *.stage.json
+	rm -f refresh-state.json* cycle-state.json* cycle-commit.json* events.jsonl* *.accept.json *.pending.json *.stage.json
 	rm -f examples/forecast.json examples/audit.json examples/model.json
 	rm -f examples/refresh-state.json* examples/cycle-state.json* examples/cycle-commit.json*
-	rm -f examples/events.jsonl* examples/occupancy-events-cursor.json* examples/*.pending.json examples/*.stage.json
+	rm -f examples/events.jsonl* examples/occupancy-events-cursor.json* examples/*.accept.json examples/*.pending.json examples/*.stage.json
 	rm -f occupancy-events-cursor.json*
 	rm -f examples/market-cache.sqlite3* examples/message-dedup.sqlite3* examples/message-journal.sqlite3* examples/canonical-output.sqlite3*
 	rm -rf audit-backups examples/audit-backups

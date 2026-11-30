@@ -211,95 +211,164 @@ def commit_cycle(config: Config, cycle_id: str) -> dict:
             "files": sorted(str(path) for path in updates), "market_archived": market is not None}
 
 
-def verify_cycle_commit(config: Config) -> dict:
-    """Report whether every projection still matches the committed record."""
+def _valid_record(record: object, *, canonical: bool = False) -> bool:
+    """Check the self-contained record before trusting it as a repair source."""
+    if not isinstance(record, dict) or record.get("version") != COMMIT_VERSION:
+        return False
+    if not isinstance(record.get("cycle_id"), str) or not record["cycle_id"].strip():
+        return False
+    documents, digests = record.get("documents"), record.get("digests")
+    names = {name for name, _ in _FILES}
+    if (not isinstance(documents, dict) or not isinstance(digests, dict)
+            or set(documents) != set(digests) or not set(documents) <= names
+            or (canonical and set(documents) != names)):
+        return False
     try:
-        record = _canonical(config) if _canonical_path(config) is not None else read_json(_commit_file(config))
-    except FileNotFoundError:
-        return {"status": "missing", "cycle_id": None, "mismatched": []}
-    except (ValueError, OSError, sqlite3.DatabaseError):
-        return {"status": "invalid", "cycle_id": None, "mismatched": []}
-    if record is None:
-        return {"status": "missing", "cycle_id": None, "mismatched": []}
-    if record.get("version") != COMMIT_VERSION:
-        return {"status": "invalid", "cycle_id": record.get("cycle_id"), "mismatched": []}
-    mismatched = []
-    if _canonical_path(config) is not None:
-        if _read(_commit_file(config)) != record:
-            mismatched.append("commit")
-        documents = record.get("documents")
-        if (not isinstance(documents, dict) or set(documents) != {name for name, _ in _FILES}
-                or not isinstance(record.get("digests"), dict)
-                or any(not isinstance(value, dict) or signature(value) != record["digests"].get(name)
-                       for name, value in documents.items())
-                or not isinstance(record.get("market"), dict)
-                or signature(record["market"]) != record.get("market_digest")):
-            return {"status": "invalid", "cycle_id": record.get("cycle_id"), "mismatched": []}
-        try:
-            with MarketCache(_canonical_path(config)) as cache:
-                canonical_market = cache.read_cycle(record["cycle_id"])
-            if canonical_market is None or signature(canonical_market) != record.get("market_digest"):
+        if any(not isinstance(value, dict) or signature(value) != digests[name]
+               for name, value in documents.items()):
+            return False
+        market = record.get("market")
+        return ((market is None and record.get("market_digest") is None and not canonical)
+                or (isinstance(market, dict) and signature(market) == record.get("market_digest")))
+    except (TypeError, ValueError):
+        return False
+
+
+def _canonical_row(config: Config) -> tuple[str, object] | None:
+    path = _canonical_path(config)
+    if path is None or not Path(path).is_file():
+        return None
+    with MarketCache(path) as cache:
+        row = cache.connection.execute(
+            "SELECT cycle_id, record_json FROM canonical_outputs ORDER BY rowid DESC LIMIT 1").fetchone()
+    if row is None:
+        return None
+    import json
+    try:
+        return row[0], json.loads(row[1])
+    except (ValueError, TypeError):
+        return row[0], None
+
+
+def _authority(config: Config) -> tuple[dict | None, list[str], str | None]:
+    """Prefer a valid canonical row; use a matching commit copy only if damaged.
+
+    If both copies are valid but disagree, neither can safely adjudicate the
+    other: report a conflict rather than silently overwriting either one.
+    """
+    canonical = _canonical_path(config) is not None
+    projection = _read(_commit_file(config))
+    if not canonical:
+        if projection is None:
+            return None, [], "invalid" if _commit_file(config).exists() else "missing"
+        return (projection, [], None) if _valid_record(projection) else (None, [], "invalid")
+    row = _canonical_row(config)
+    if row is None:
+        # With no newer row to contradict it, the validated latest commit copy
+        # identifies the missing row. A newer canonical row always wins below.
+        if _valid_record(projection, canonical=True):
+            return projection, ["canonical"], None
+        return None, [], "missing"
+    cycle_id, record = row
+    row_valid = _valid_record(record, canonical=True) and record["cycle_id"] == cycle_id
+    copy_valid = (_valid_record(projection, canonical=True)
+                  and projection["cycle_id"] == cycle_id)
+    if row_valid:
+        if copy_valid and record != projection:
+            return None, ["canonical", "commit"], "conflict"
+        # A valid newer canonical row and an older JSON copy is a normal crash
+        # between the SQLite commit and the projection batch.
+        if (_valid_record(projection, canonical=True) and projection["cycle_id"] != cycle_id
+                and isinstance(projection.get("committed_at"), str)
+                and isinstance(record.get("committed_at"), str)
+                and projection["committed_at"] > record["committed_at"]):
+            return None, ["canonical", "commit"], "conflict"
+        return record, ([] if projection == record else ["commit"]), None
+    if copy_valid:
+        return projection, ["canonical"], None
+    return None, ["canonical"], "invalid"
+
+
+def verify_cycle_commit(config: Config) -> dict:
+    """Check the canonical row, archived snapshot and all JSON projections."""
+    try:
+        record, mismatched, error = _authority(config)
+        if error:
+            return {"status": error, "cycle_id": None, "mismatched": mismatched}
+        assert record is not None
+        canonical_path = _canonical_path(config)
+        if canonical_path is not None:
+            if not Path(canonical_path).is_file():
                 mismatched.append("canonical_market")
-        except (KeyError, ValueError, OSError, sqlite3.DatabaseError):
-            return {"status": "invalid", "cycle_id": record.get("cycle_id"), "mismatched": []}
-    documents = record.get("documents", {})
-    digests = record.get("digests", {})
-    for name, path in _targets(config).items():
-        if name not in documents:
-            if _read(path) is not None:
+            else:
+                with MarketCache(canonical_path) as cache:
+                    if not cache.cycle_projection_matches(record["cycle_id"], record["market"]):
+                        mismatched.append("canonical_market")
+        documents, digests = record["documents"], record["digests"]
+        for name, path in _targets(config).items():
+            actual = _read(path)
+            if name not in documents:
+                if actual is not None:
+                    mismatched.append(name)
+            elif actual is None or signature(actual) != digests[name]:
                 mismatched.append(name)
-            continue
-        actual = _read(path)
-        if actual is None or signature(actual) != digests.get(name):
-            mismatched.append(name)
-    if record.get("market_digest") is not None:
-        market = None
-        if config.market_cache_file is not None and Path(config.market_cache_file).is_file():
-            try:
+        if record["market"] is not None:
+            if config.market_cache_file is None or not Path(config.market_cache_file).is_file():
+                mismatched.append("market")
+            else:
                 with MarketCache(config.market_cache_file) as cache:
-                    market = cache.read_cycle(record["cycle_id"])
-            except (ValueError, OSError, sqlite3.DatabaseError):
-                market = None
-        if market is None or signature(market) != record["market_digest"]:
-            mismatched.append("market")
-    return {"status": "drift" if mismatched else "ok", "cycle_id": record["cycle_id"],
-            "mismatched": mismatched, "committed_at": record.get("committed_at")}
+                    if not cache.cycle_projection_matches(record["cycle_id"], record["market"]):
+                        mismatched.append("market")
+        return {"status": "drift" if mismatched else "ok", "cycle_id": record["cycle_id"],
+                "mismatched": mismatched, "committed_at": record.get("committed_at")}
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.DatabaseError):
+        return {"status": "invalid", "cycle_id": None, "mismatched": []}
 
 
 def repair_cycle_commit(config: Config) -> dict:
-    """Restore drifted JSON projections and the archived market snapshot."""
+    """Rebuild drift from one validated record; refuse ambiguous authorities.
+
+    SQLite updates, cache updates, the recoverable JSON batch, cursor commits
+    and worker side effects remain separate transactions. Readers can observe
+    intermediate generations or a crash can require another repair.
+    """
     report = verify_cycle_commit(config)
-    if report["status"] in {"missing", "invalid"}:
+    if report["status"] not in {"ok", "drift"}:
         return report
     try:
-        record = _canonical(config) if _canonical_path(config) is not None else read_json(_commit_file(config))
-        if record is None:
-            raise ValueError("missing canonical record")
-    except (FileNotFoundError, ValueError, OSError, sqlite3.DatabaseError):
-        return {"status": "invalid", "cycle_id": None, "mismatched": []}
-    restored = []
-    for name in report["mismatched"]:
-        if name == "commit":
-            atomic_json(_commit_file(config), record)
-            restored.append(name)
-            continue
-        if name == "canonical_market":
-            continue  # Never rewrite a corrupt canonical database from a projection.
-        if name == "market":
-            if record.get("market") is not None and config.market_cache_file is not None:
-                with MarketCache(config.market_cache_file) as cache:
-                    try:
-                        if _canonical_path(config) is None:
-                            cache.write_cycle(record["cycle_id"], record["market"])
-                        else:
-                            cache.restore_cycle_projection(record["cycle_id"], record["market"])
-                    except ValueError:
-                        continue
+        record, _, error = _authority(config)
+        if error or record is None:
+            return {"status": error or "invalid", "cycle_id": None, "mismatched": []}
+        restored = []
+        if "canonical" in report["mismatched"]:
+            with MarketCache(_canonical_path(config)) as cache:
+                cache.restore_canonical_record(record["cycle_id"], record)
+            restored.append("canonical")
+        if "canonical_market" in report["mismatched"]:
+            with MarketCache(_canonical_path(config)) as cache:
+                cache.restore_cycle_projection(record["cycle_id"], record["market"], canonical_record=record)
+            restored.append("canonical_market")
+        if "market" in report["mismatched"] and config.market_cache_file is not None:
+            with MarketCache(config.market_cache_file) as cache:
+                # The canonical and market paths may identify the same database.
+                same = (_canonical_path(config) is not None
+                        and Path(config.market_cache_file).resolve() == Path(_canonical_path(config)).resolve())
+                cache.restore_cycle_projection(record["cycle_id"], record["market"],
+                                               canonical_record=record if same else None)
+            restored.append("market")
+        updates = {}
+        for name in report["mismatched"]:
+            if name == "commit":
+                updates[_commit_file(config)] = record
                 restored.append(name)
-            continue
-        if name in record.get("documents", {}):
-            atomic_json(_targets(config)[name], record["documents"][name])
-            restored.append(name)
-    final = verify_cycle_commit(config)
-    final["restored"] = restored
-    return final
+            elif name in record["documents"]:
+                updates[_targets(config)[name]] = record["documents"][name]
+                restored.append(name)
+        if updates:
+            atomic_batch(updates, pending_manifest(config))
+        final = verify_cycle_commit(config)
+        final["restored"] = restored
+        return final
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.DatabaseError):
+        return {"status": "invalid", "cycle_id": record.get("cycle_id") if record else None,
+                "mismatched": report["mismatched"], "restored": restored}

@@ -149,25 +149,84 @@ class MarketCache:
             con.rollback()
             raise
 
-    def restore_cycle_projection(self, cycle_id: str, snapshot: dict) -> None:
-        """Restore an independent cache projection from an authoritative copy.
+    def restore_cycle_projection(self, cycle_id: str, snapshot: dict, *, canonical_record: dict | None = None) -> None:
+        """Restore one archive row and its derived rows in a single transaction.
 
-        A database containing a canonical record for this cycle cannot be
-        overwritten here. Deletions and re-insertion share one transaction.
+        A canonical cycle may only be restored from its unchanged canonical
+        record. Shared observations and their provenance are never deleted.
         """
         if not isinstance(cycle_id, str) or not cycle_id.strip() or not isinstance(snapshot, dict):
             raise ValueError("cycle_id and snapshot are required")
         con = self.connection
         con.execute("BEGIN IMMEDIATE")
         try:
-            if con.execute("SELECT 1 FROM canonical_outputs WHERE cycle_id=?", (cycle_id,)).fetchone():
-                raise ValueError("cannot replace a canonical cycle")
+            row = con.execute("SELECT record_json FROM canonical_outputs WHERE cycle_id=?", (cycle_id,)).fetchone()
+            if row and (canonical_record is None or json.loads(row[0]) != canonical_record
+                        or canonical_record.get("market") != snapshot):
+                raise ValueError("cannot replace a canonical cycle without its authoritative record")
             con.execute("DELETE FROM cycle_observations WHERE cycle_id=?", (cycle_id,))
             con.execute("DELETE FROM coverage WHERE cycle_id=?", (cycle_id,))
-            con.execute("DELETE FROM cycles WHERE cycle_id=?", (cycle_id,))
-            con.execute("DELETE FROM provenance WHERE observation_id NOT IN (SELECT observation_id FROM cycle_observations)")
-            con.execute("DELETE FROM observations WHERE observation_id NOT IN (SELECT observation_id FROM cycle_observations)")
-            self._write_cycle(cycle_id, snapshot)
+            document = _json(snapshot)
+            digest = hashlib.sha256(document.encode("utf-8")).hexdigest()
+            if con.execute("SELECT 1 FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone():
+                con.execute("UPDATE cycles SET snapshot_hash=?, snapshot_json=?, observation_version=? WHERE cycle_id=?",
+                            (digest, document, OBSERVATION_VERSION, cycle_id))
+            else:
+                con.execute("INSERT INTO cycles VALUES (?,?,?,?,?)", (cycle_id, _now(), digest, document, OBSERVATION_VERSION))
+            for quote in snapshot.get("quotes", []):
+                self._insert_observation(cycle_id, quote)
+            for day, coverage in snapshot.get("coverage", {}).get("per_night", {}).items():
+                con.execute("INSERT INTO coverage VALUES (?,?,?)", (cycle_id, day, _json(coverage)))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+
+    def cycle_projection_matches(self, cycle_id: str, snapshot: dict) -> bool:
+        """Check snapshot, stored hash, observation links and per-night coverage."""
+        con = self.connection
+        row = con.execute("SELECT snapshot_hash, snapshot_json, observation_version FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone()
+        if row is None:
+            return False
+        try:
+            if json.loads(row[1]) != snapshot or row[0] != _digest(snapshot) or row[2] != OBSERVATION_VERSION:
+                return False
+            expected_coverage = snapshot.get("coverage", {}).get("per_night", {})
+            actual_coverage = {day: json.loads(value) for day, value in con.execute(
+                "SELECT stay_date, record_json FROM coverage WHERE cycle_id=?", (cycle_id,))}
+            if expected_coverage != actual_coverage:
+                return False
+            expected_keys = set()
+            for quote in snapshot.get("quotes", []):
+                required = ("property_id", "checkin", "checkout", "guests", "currency", "retrieved_at")
+                fields = (*required, "room_type", "max_guests", "rate_plan", "refundable", "breakfast_included",
+                          "tax_included", "mandatory_fees", "price_semantics", "available", "price",
+                          "conversion", "converted", "original_amount", "original_currency", "conversion_rate",
+                          "conversion_as_of", "conversion_source")
+                key_data = {field: quote.get(field) for field in fields}
+                key_data["retrieved_at"] = parse_timestamp(quote["retrieved_at"]).isoformat()
+                expected_keys.add(_digest(key_data))
+            actual_keys = {row[0] for row in con.execute(
+                "SELECT o.semantic_key FROM observations o JOIN cycle_observations c USING(observation_id) WHERE c.cycle_id=?", (cycle_id,))}
+            return expected_keys == actual_keys
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return False
+
+    def restore_canonical_record(self, cycle_id: str, record: dict) -> None:
+        """Restore a canonical row from a caller-validated authoritative copy.
+
+        Snapshot and record are written together if both rows are missing.
+        Existing snapshots are checked or repaired separately by the caller.
+        """
+        if not isinstance(record, dict) or record.get("cycle_id") != cycle_id:
+            raise ValueError("canonical record cycle mismatch")
+        con = self.connection
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if not con.execute("SELECT 1 FROM cycles WHERE cycle_id=?", (cycle_id,)).fetchone():
+                self._write_cycle(cycle_id, record["market"])
+            con.execute("INSERT INTO canonical_outputs VALUES (?,?) ON CONFLICT(cycle_id) "
+                        "DO UPDATE SET record_json=excluded.record_json", (cycle_id, _json(record)))
             con.commit()
         except BaseException:
             con.rollback()

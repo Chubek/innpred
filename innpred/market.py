@@ -9,7 +9,7 @@ from statistics import mean
 from .config import Config
 from .parsers import type_key
 from .provider import OBSERVATION_VERSION, parse_timestamp
-from .sources import assertion_covers, comparable_quote, currency_code, requested_stays
+from .sources import POLICY_EVIDENCE_KEYS, assertion_covers, comparable_quote, currency_code, requested_stays
 
 
 def _quantile(values: list[float], q: float) -> float | None:
@@ -246,7 +246,12 @@ def normalize_market(discovery: dict, quote_result: dict, config: Config, horizo
         unavailable = {q["property_id"] for q in day_quotes if not q["available"]} - valid
         observed = per_day[day]["observed"] & eligible
         reported = provider_nights.get(day, {}) if isinstance(provider_nights, dict) else {}
+        # Preserve the exact flat POLICY_EVIDENCE_KEYS documented in sources.py
+        # for workers consuming coverage.per_night[day]; these are declarations,
+        # not independently verified legal authorization or market completeness.
+        evidence = {key: reported[key] for key in POLICY_EVIDENCE_KEYS if key in reported}
         night_coverage[day] = {
+            **evidence,
             "eligible_properties": len(eligible), "observed_properties": len(observed),
             "valid_offers": sum(q["available"] and q["price"] is not None for q in day_quotes),
             "priced_properties": len(valid), "rejected_offers": per_day[day]["rejected"] + reported.get("rejected_offers", 0),

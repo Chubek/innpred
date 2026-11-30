@@ -64,6 +64,24 @@ def test_stale_and_missing_coverage_are_not_unavailable(setup_market):
     assert market["coverage"]["rejected"]["stale_observation"] == 1
 
 
+def test_normalized_nightly_policy_evidence_and_unknown_availability(setup_market):
+    config, discovery, result = setup_market
+    evidence = {"status": "rate_limited", "reason": "rate_limited", "allowed": False,
+                "authorization_confirmed": True, "live_evidence_level": "live_verified",
+                "robots_verified": True, "robots_rule": {"directive": "allow", "path": "/"},
+                "robots_user_agent": "*", "robots_matched_agents": ["*"], "crawl_delay": 3,
+                "retry_after_header": "120", "retry_after_seconds": 120}
+    result["coverage"]["http"] = {**evidence, "requests": 3, "next_request_at": 123}
+    for day in ("2030-01-01", "2030-01-02"):
+        result["coverage"]["per_night"].setdefault(day, {}).update(evidence)
+    market = normalize(config, discovery, result)
+    assert market["coverage"]["quotes"]["http"] == {**evidence, "requests": 3}
+    for night in market["coverage"]["per_night"].values():
+        assert {key: night[key] for key in evidence} == evidence
+        assert night["unknown_availability"] == 3
+        assert night["unavailable_properties"] == 0
+
+
 def test_invalid_future_currency_and_rate_plan(setup_market):
     config, discovery, result = setup_market
     result["quotes"] = [quote(retrieved_at="2026-01-01T00:00:00"),

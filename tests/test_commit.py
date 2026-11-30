@@ -102,6 +102,79 @@ def test_canonical_commit_repairs_missing_and_corrupt_projections(tmp_path: Path
     assert commit_cycle(config, "c1")["commit"] == "committed"
 
 
+def test_all_projection_and_canonical_row_drift_repaired_from_one_record(tmp_path: Path):
+    config = replace(_config(tmp_path), canonical_output_db=tmp_path / "canonical.sqlite")
+    snapshot = {"quotes": [], "coverage": {"per_night": {"2030-01-01": {"priced": 1}}}}
+    with MarketCache(config.market_cache_file) as cache:
+        cache.write_cycle("c1", snapshot)
+    commit_cycle(config, "c1")
+    for path in (config.output_file, config.model_file, config.audit_file):
+        write_json_file(path, {"tampered": True})
+    with MarketCache(config.market_cache_file) as cache:
+        cache.connection.execute("UPDATE cycles SET snapshot_hash='bad' WHERE cycle_id='c1'")
+        cache.connection.commit()
+    with MarketCache(config.canonical_output_db) as cache:
+        cache.connection.execute("UPDATE canonical_outputs SET record_json='{}' WHERE cycle_id='c1'")
+        cache.connection.execute("UPDATE cycles SET snapshot_json='{}' WHERE cycle_id='c1'")
+        cache.connection.commit()
+    drift = verify_cycle_commit(config)
+    assert set(drift["mismatched"]) == {"canonical", "canonical_market", "market", "forecast", "model", "audit"}
+    repaired = repair_cycle_commit(config)
+    assert repaired["status"] == "ok"
+    assert set(repaired["restored"]) == set(drift["mismatched"])
+    assert read_json(config.audit_file)["records"][0]["cycle_id"] == "c1"
+    with MarketCache(config.canonical_output_db) as cache:
+        assert cache.read_canonical("c1") == read_json(config.cycle_commit_file)
+        assert cache.cycle_projection_matches("c1", snapshot)
+
+
+def test_missing_canonical_row_and_database_recovered(tmp_path: Path):
+    config = replace(_config(tmp_path), canonical_output_db=tmp_path / "canonical.sqlite")
+    snapshot = {"quotes": [], "coverage": {"per_night": {}}}
+    with MarketCache(config.market_cache_file) as cache:
+        cache.write_cycle("c1", snapshot)
+    commit_cycle(config, "c1")
+    with MarketCache(config.canonical_output_db) as cache:
+        cache.connection.execute("DELETE FROM canonical_outputs WHERE cycle_id='c1'")
+        cache.connection.commit()
+    assert "canonical" in verify_cycle_commit(config)["mismatched"]
+    assert repair_cycle_commit(config)["status"] == "ok"
+    config.canonical_output_db.unlink()
+    assert set(verify_cycle_commit(config)["mismatched"]) == {"canonical", "canonical_market"}
+    assert repair_cycle_commit(config)["status"] == "ok"
+
+
+def test_divergent_valid_canonical_and_commit_fail_closed(tmp_path: Path):
+    from innpred.util import signature
+    config = replace(_config(tmp_path), canonical_output_db=tmp_path / "canonical.sqlite")
+    with MarketCache(config.market_cache_file) as cache:
+        cache.write_cycle("c1", {"quotes": []})
+    commit_cycle(config, "c1")
+    copy = read_json(config.cycle_commit_file)
+    copy["documents"]["model"]["method"] = "different"
+    copy["digests"]["model"] = signature(copy["documents"]["model"])
+    write_json_file(config.cycle_commit_file, copy)
+    assert verify_cycle_commit(config)["status"] == "conflict"
+    assert repair_cycle_commit(config)["status"] == "conflict"
+    assert read_json(config.cycle_commit_file) == copy
+
+
+def test_interrupted_batch_preserves_staged_recovery_data(tmp_path: Path, monkeypatch):
+    manifest = tmp_path / "pending.json"
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    original = util.os.replace
+    def interrupt(source, target):
+        if Path(target) == second:
+            raise OSError("injected interruption")
+        return original(source, target)
+    monkeypatch.setattr(util.os, "replace", interrupt)
+    with pytest.raises(OSError, match="injected"):
+        atomic_batch({first: {"n": 1}, second: {"n": 2}}, manifest)
+    monkeypatch.setattr(util.os, "replace", original)
+    assert recover_batch(manifest)["status"] == "committed"
+    assert read_json(first) == {"n": 1} and read_json(second) == {"n": 2}
+
+
 def test_retention_conservative_dates_and_rotated_backups(tmp_path: Path):
     config = replace(_config(tmp_path), audit_retention_days=10,
                      event_journal_retention_days=10, audit_backup_dir=tmp_path / "backups",

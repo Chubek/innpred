@@ -111,7 +111,7 @@ def test_rollback_leaves_no_partial_cycle(tmp_path: Path):
 
 
 def test_live_style_discovery_budget_to_normalization_is_offline(tmp_path: Path):
-    config = _profile(tmp_path, booking=True)
+    config = replace(_profile(tmp_path, booking=True), live_evidence_level="authorized_capture")
     calls = []
     own = {"@type": "Hotel", "name": "Own", "geo": {"latitude": 40.73, "longitude": -73.99}}
     competitor = {"@type": "Hotel", "name": "Near", "url": "https://www.booking.com/hotel/us/near.html",
@@ -124,7 +124,7 @@ def test_live_style_discovery_budget_to_normalization_is_offline(tmp_path: Path)
     def fetch(url):
         calls.append(url)
         if url.endswith("/robots.txt"):
-            return FetchResult("User-agent: *\nAllow: /\n", url)
+            return FetchResult("User-agent: *\nAllow: /\nCrawl-delay: 0\n", url)
         item = own if "/own.html" in url else competitor
         return FetchResult('<script type="application/ld+json">' + json.dumps(item) + '</script>', url)
 
@@ -138,6 +138,16 @@ def test_live_style_discovery_budget_to_normalization_is_offline(tmp_path: Path)
     assert market["scraping_metrics"]["requests"] == len(calls)
     assert market["scraping_metrics"]["request_budget"] == config.max_requests
     assert all(night["priced_properties"] == 1 for night in market["coverage"]["per_night"].values())
+    http = market["coverage"]["quotes"]["http"]
+    assert http["status"] == "permitted" and http["reason"] == "policy_allowed"
+    assert http["authorization_confirmed"] is True
+    assert http["live_evidence_level"] == "authorized_capture"
+    assert http["robots_verified"] is True and http["crawl_delay"] == 0
+    for night in market["scraping_metrics"]["per_night"].values():
+        for key in ("status", "reason", "allowed", "authorization_confirmed", "live_evidence_level",
+                    "robots_verified", "robots_rule", "robots_user_agent", "robots_matched_agents",
+                    "crawl_delay", "retry_after_header", "retry_after_seconds"):
+            assert night[key] == http[key]
 
 
 def test_supervisor_reuses_fresh_snapshot_when_refresh_deferred(tmp_path: Path, cli_env):

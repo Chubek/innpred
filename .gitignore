@@ -27,6 +27,7 @@ blotter.lock
 refresh-state.json*
 events.jsonl*
 cycle-state.json*
+*.accept.json
 cycle-commit.json*
 occupancy-events-cursor.json*
 occupancy-events.jsonl*

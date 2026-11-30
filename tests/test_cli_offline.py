@@ -60,6 +60,41 @@ def test_offline_events_and_durable_messages_commit_after_cycle(
     journal.close()
 
 
+def test_transport_policy_evidence_reaches_publisher_and_audit(tmp_path: Path):
+    from types import SimpleNamespace
+    from innpred.messaging import Envelope
+    from innpred.workers import _audit, _policy_from_market, _scraping_metrics, _stage
+
+    evidence = {"status": "rate_limited", "reason": "http_429", "allowed": False,
+                "authorization_confirmed": True, "live_evidence_level": "live_verified",
+                "robots_verified": True, "robots_rule": {"directive": "allow", "value": "/"},
+                "robots_user_agent": "innpred", "robots_matched_agents": ["*"],
+                "crawl_delay": 5, "retry_after_header": "120", "retry_after_seconds": 120}
+    market = {"coverage": {"quotes": {"http": {**evidence, "requests": 1}},
+                           "per_night": {"2030-01-01": {**evidence, "unknown": 1}}},
+              "errors": [{"code": "policy_denied"}], "source": {}}
+    market["acquisition_policy"] = _policy_from_market(market, {"status": "permitted", "reason": "gate", "retry_after": 0})
+    market["scraping_metrics"] = _scraping_metrics(market, cache_hit=False, elapsed_ms=1)
+    assert market["acquisition_policy"]["status"] == "rate_limited"
+    for key, value in evidence.items():
+        assert market["scraping_metrics"][key] == value
+        assert market["acquisition_policy"][key] == value
+        assert market["scraping_metrics"]["per_night"]["2030-01-01"][key] == value
+    config = SimpleNamespace(output_file=tmp_path / "forecast.json", model_file=tmp_path / "model.json",
+                             audit_file=tmp_path / "audit.json")
+    message = Envelope(sender="predictor", recipient="publisher", topic="forecast.ready", cycle_id="cycle",
+                       message_id="one", created_at="2030-01-01T00:00:00Z",
+                       payload={"forecast": {"status": "partial", "trace": []}, "market": market,
+                                "occupancy": {}, "horizon": [], "guest_counts": []})
+    responses = _stage("publisher", config, message)
+    audit_payload = responses[0][2]
+    _audit(config, Envelope(sender="publisher", recipient="auditor", topic="audit.record", cycle_id="cycle",
+                            message_id="two", created_at="2030-01-01T00:00:00Z", payload=audit_payload))
+    record = read_json(config.audit_file)["records"][0]
+    assert record["acquisition_policy"] == market["acquisition_policy"]
+    assert record["scraping_metrics"] == market["scraping_metrics"]
+
+
 def test_cli_help_and_configuration_errors(tmp_path: Path, cli_env: dict[str, str]):
     help_result = _run(["--help"], tmp_path, cli_env)
     assert help_result.returncode == 0
@@ -104,6 +139,14 @@ def test_offline_cli_once_writes_forecast_audit_model_and_worker_blotter(
     assert latest["status"] == "ok"
     assert latest["forecast_nights"] == 4
     assert latest["model_file"] == str((tmp_path / "model.json").resolve())
+    metrics = forecast["market"]["scraping_metrics"]
+    assert metrics["live_evidence_level"] == "synthetic_only"
+    assert metrics["authorization_confirmed"] is False
+    assert metrics["status"] == "permitted" and metrics["reason"] == "offline_provider"
+    assert all(night["live_evidence_level"] == "synthetic_only"
+               for night in metrics["per_night"].values())
+    assert latest["scraping_metrics"] == metrics
+    assert latest["acquisition_policy"] == forecast["market"]["acquisition_policy"]
     assert {row.get("sender") for row in records} >= {"publisher"}
 
     blotter = Blotter(tmp_path / "blotter")

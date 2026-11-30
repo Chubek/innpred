@@ -32,6 +32,7 @@ def test_valid_and_recognized_representations_are_separate_from_synthetic(tmp_pa
     assert report["authorized_captures"]["representations"] == ["property_card", "property_link"]
     assert report["synthetic_fixtures"] == {"inspected": False, "representations": []}
     assert "no live compatibility" in report["evidence_note"]
+    assert "conservative privacy screen cannot prove complete sanitization" in report["evidence_note"]
     assert "operator-reference-1" not in json.dumps(report)
     assert "<div" not in json.dumps(report)
 
@@ -46,6 +47,11 @@ def test_valid_and_recognized_representations_are_separate_from_synthetic(tmp_pa
     {"body": "person@example.test"}, {"body": '{"api_key":"abc"}'},
     {"body": '{"sessionId":"abc"}'}, {"body": "pass&#119;ord=abc"},
     {"body": "email%3Dperson%40example.test"},
+    {"body": "pass%2577ord%253Dvalue"},
+    {"origin": "https://customername.example.test"},
+    {"origin": "https://%65mail.example.test"},
+    {"authorization_tag": "person%40example.test"},
+    {"authorization_tag": "pass&#119;ord"},
 ])
 def test_invalid_capture_is_rejected(tmp_path, changes):
     path = write_capture(tmp_path / "capture.json", **changes)
@@ -70,6 +76,22 @@ def test_missing_extra_and_duplicate_fields_rejected(tmp_path):
     path.write_text('{"origin":"https://example.test","origin":"https://example.test"}')
     with pytest.raises(ValueError):
         load_capture(path)
+
+
+def test_attestation_required_per_capture_and_rejection_does_not_leak_metadata(tmp_path):
+    write_capture(tmp_path / "good.json")
+    path = tmp_path / "unattested.json"
+    obj = example()
+    del obj["sanitized"]
+    path.write_text(json.dumps(obj))
+    write_capture(tmp_path / "private.json", authorization_tag="person%40example.test")
+    report = verify_captures(tmp_path)
+    assert report["status"] == "invalid"
+    assert report["authorized_captures"]["accepted"] == 1
+    assert report["authorized_captures"]["rejected"] == 2
+    assert report["authorized_captures"]["representations"] == ["property_card", "property_link"]
+    assert "person%40example.test" not in json.dumps(report)
+    assert "cannot prove complete sanitization" in verify_captures(None)["evidence_note"]
 
 
 def test_empty_missing_bad_directory_and_symlink(tmp_path):
@@ -105,4 +127,7 @@ def test_cli_verification_and_existing_modes(tmp_path, cli_env):
         assert result.returncode in (0, 1), result.stderr
         assert "status" in json.loads(result.stdout)
     write_capture(captures / "bad.json", sanitized=False)
-    assert run("--verify-captures").returncode == 1
+    result = run("--verify-captures")
+    assert result.returncode == 1
+    assert "attestation required" in result.stdout
+    assert "cannot prove complete sanitization" in result.stdout

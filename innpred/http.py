@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -86,6 +87,14 @@ class PolicyError(FetchError):
     code = "policy_denied"
 
 
+class RobotsUnverifiableError(PolicyError):
+    """Robots policy could not be verified for the requested URL."""
+
+
+class RobotsDisallowedError(PolicyError):
+    """A verified robots rule disallows the requested URL."""
+
+
 class AuthorizationError(PolicyError):
     """The operator has not attested to independent authorization."""
     code = "authorization_required"
@@ -148,18 +157,19 @@ def _header(headers: Mapping[str, str], name: str) -> str | None:
     return next((value for key, value in headers.items() if key.lower() == name.lower()), None)
 
 
-def _retry_after(value: str | None) -> float:
+def _parse_retry_after(value: str | None) -> float | None:
     if not value:
-        return 0.0
+        return None
     try:
-        if value.isdecimal():
-            return float(value)
+        if value.isascii() and value.isdecimal():
+            seconds = float(value)
+            return seconds if seconds != float("inf") else None
         until = parsedate_to_datetime(value)
         if until.tzinfo is None:
             until = until.replace(tzinfo=timezone.utc)
         return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
     except (OverflowError, TypeError, ValueError):
-        return 0.0
+        return None
 
 
 class PublicHTTP:
@@ -178,11 +188,36 @@ class PublicHTTP:
         self.wait_until = wait_until
         self.blocked = False
         self._deferred_error: RateLimitError | None = None
-        self.robots: dict[str, _Robots | None] = {}
+        self.robots: dict[str, RobotsPolicy | None] = {}
         self._robots_expiry: dict[str, float] = {}
+        self._policy_status = "unauthorized" if not self.authorization_confirmed else "deferred"
+        self._policy_reason = "authorization_required" if not self.authorization_confirmed else "not_checked"
+        self._robots_verified = False
+        self._robots_evidence: dict = {}
+        self._retry_after_header: str | None = None
+        self._retry_after_seconds: float | None = None
         self.opener = build_opener(_NoRedirect()) if fetch is None else None
         self.last_result: FetchResult | None = None
         self._redirects: list[str] = []
+
+    def policy_state(self) -> dict:
+        """Return transport policy evidence, not proof of legal authorization.
+
+        Robots fields describe the most recently checked document URL; retry
+        fields preserve the last observed Retry-After response, including one
+        followed by a successful retry. No robots document means unverified.
+        """
+        return {"status": self._policy_status, "reason": self._policy_reason,
+                "allowed": self._policy_status == "permitted",
+                "authorization_confirmed": self.authorization_confirmed,
+                "live_evidence_level": self.live_evidence_level,
+                "robots_verified": self._robots_verified,
+                "robots_rule": deepcopy(self._robots_evidence.get("robots_rule")),
+                "robots_user_agent": self._robots_evidence.get("robots_user_agent"),
+                "robots_matched_agents": list(self._robots_evidence.get("robots_matched_agents", [])),
+                "crawl_delay": self._robots_evidence.get("crawl_delay"),
+                "retry_after_header": self._retry_after_header,
+                "retry_after_seconds": self._retry_after_seconds}
 
     def _transport(self, url: str, limit: int, *, robots: bool = False) -> FetchResult:
         if self.fetch is not None:
@@ -261,8 +296,12 @@ class PublicHTTP:
                         raise InvalidResponseError(f"HTTP {code} redirect missing Location", status=code)
                     return None, location, None
                 if code in _TRANSIENT:
-                    retry_after = _retry_after(_header(result.headers, "retry-after"))
-                    self.wait_until = max(self.wait_until, time.monotonic() + retry_after)
+                    header = _header(result.headers, "retry-after")
+                    parsed_retry_after = _parse_retry_after(header)
+                    if header is not None:
+                        self._retry_after_header = header
+                        self._retry_after_seconds = parsed_retry_after
+                    self.wait_until = max(self.wait_until, time.monotonic() + (parsed_retry_after or 0.0))
                     if attempt >= min(self.config.retry_attempts, 8):
                         if code == 429:
                             self.blocked = True
@@ -292,7 +331,7 @@ class PublicHTTP:
             self.wait_until = max(self.wait_until, time.monotonic() + min(8, 2 ** attempt))
         raise TransientTransportError("request retries exhausted")
 
-    def _rules(self, url: str) -> _Robots | None:
+    def _rules(self, url: str) -> RobotsPolicy | None:
         if not self.config.respect_robots:
             return None
         host = urlsplit(url).netloc
@@ -325,18 +364,53 @@ class PublicHTTP:
                 self._robots_expiry[host] = float("inf")
                 if isinstance(exc, (ChallengeError, RateLimitError, BudgetExhaustedError)):
                     raise
-                raise PolicyError(f"robots.txt unavailable or invalid: {exc}") from exc
+                raise RobotsUnverifiableError(f"robots.txt unavailable or invalid: {exc}") from exc
             except (OSError, ValueError) as exc:
                 self.robots[host] = None
                 self._robots_expiry[host] = float("inf")
-                raise PolicyError(f"robots.txt unavailable or invalid: {exc}") from exc
+                raise RobotsUnverifiableError(f"robots.txt unavailable or invalid: {exc}") from exc
         rules = self.robots[host]
         if rules is None:
-            raise PolicyError("robots.txt not verified; public request denied")
+            raise RobotsUnverifiableError("robots.txt not verified; public request denied")
         return rules
 
     def get(self, url: str) -> tuple[str, str]:
         """Return HTML and its effective URL, checking every redirect hop."""
+        try:
+            result = self._get(url)
+        except FetchError as exc:
+            if isinstance(exc, AuthorizationError):
+                self._policy_status, self._policy_reason = "unauthorized", exc.code
+            elif isinstance(exc, RateLimitError):
+                self._policy_status, self._policy_reason = "rate_limited", exc.code
+            elif isinstance(exc, BudgetExhaustedError):
+                self._policy_status, self._policy_reason = "deferred", exc.code
+            elif isinstance(exc, (PolicyError, ChallengeError)):
+                reason = ("robots_unverifiable" if isinstance(exc, RobotsUnverifiableError) else
+                          "robots_disallowed" if isinstance(exc, RobotsDisallowedError) else exc.code)
+                self._policy_status, self._policy_reason = "blocked", reason
+            else:
+                self._policy_status, self._policy_reason = "deferred", exc.code
+            raise
+        self._policy_status, self._policy_reason = "permitted", "policy_allowed"
+        return result
+
+    def _check_robots(self, url: str) -> RobotsPolicy | None:
+        # Reset before retrieval so a failed check for a different host cannot
+        # inherit an earlier host's verified policy or matching rule.
+        self._robots_verified = False
+        self._robots_evidence = {}
+        rules = self._rules(url)
+        if rules is None and getattr(self.config, "provider", None) == "booking_page":
+            raise RobotsUnverifiableError("robots enforcement required for booking_page")
+        if rules is not None:
+            self._robots_verified = True
+            self._robots_evidence = rules.decision(url, authorization_confirmed=self.authorization_confirmed)
+            if not self._robots_evidence["allowed"]:
+                raise RobotsDisallowedError("URL disallowed by robots.txt")
+        return rules
+
+    def _get(self, url: str) -> tuple[str, str]:
         url = booking_url(url)
         require_authorization(self.config)
         if self.blocked:
@@ -349,9 +423,7 @@ class PublicHTTP:
             if urlsplit(url).path.rstrip("/").casefold() in _LOGIN_PATHS:
                 self.blocked = True
                 raise PolicyError("sign-in required; public requests stopped")
-            rules = self._rules(url)
-            if rules and not rules.permits(url):
-                raise PolicyError("URL disallowed by robots.txt")
+            rules = self._check_robots(url)
             delay = max(self.config.request_delay_seconds, rules.delay if rules else 0)
             text, location, effective = self._request(url, interval=delay, limit=4_000_000)
             if location is None:
@@ -374,9 +446,7 @@ class PublicHTTP:
                         if urlsplit(hop).path.rstrip("/").casefold() in _LOGIN_PATHS or is_challenge_url(hop):
                             self.blocked = True
                             raise PolicyError("redirect to restricted page; public requests stopped")
-                        rules = self._rules(hop)
-                        if rules and not rules.permits(hop):
-                            raise PolicyError("redirect URL disallowed by robots.txt")
+                        self._check_robots(hop)
                     self.last_result = result
                 if self.last_result:
                     self.last_result = replace(self.last_result, url=effective or url,

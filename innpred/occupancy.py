@@ -1,15 +1,12 @@
 """Bounded, read-only polling of an operator-written occupancy JSONL journal.
 
-Each complete line is either an occupancy snapshot or an object with an
-``occupancy`` snapshot and optional ISO-8601 ``timestamp``. A timestamp, when
-present, must be timezone-aware and not in the future. Events are applied in
-file order, not timestamp order. A partial final line is left for the next
-poll. A poll consumes at most ``max_bytes`` and skips oversized lines in
-bounded chunks. No cursor is persisted until :func:`commit_cursor` is called.
-
-Cursors include file identity and a digest of preceding bytes to detect common
-rotation and copy-truncate cases, including regrowth beyond the old offset.
-Unobserved changes in an already-rotated file cannot be recovered here.
+Numbered rotations (``journal.1`` newest, larger numbers older) are read oldest
+first after the cursor's inode. Files deleted before they are read are
+unrecoverable. Copy-truncate is detected via the offset anchor when possible;
+indistinguishable rewrites cannot be detected. No cursor is persisted until
+:func:`commit_cursor` is called. Oversized records are counted once in the
+proposed cursor's cumulative ``oversized_lines`` diagnostic, including while
+the remainder of a record is being discarded across polls.
 """
 from __future__ import annotations
 
@@ -38,7 +35,9 @@ def _valid_cursor(cursor: object) -> bool:
                     for k in ("device", "inode", "offset"))
             and isinstance(cursor.get("anchor"), str)
             and len(cursor["anchor"]) == 64
-            and type(cursor.get("discarding", False)) is bool)
+            and type(cursor.get("discarding", False)) is bool
+            and type(cursor.get("oversized_lines", 0)) is int
+            and cursor.get("oversized_lines", 0) >= 0)
 
 
 def _load_cursor(path: Path) -> dict | None:
@@ -72,67 +71,107 @@ def _event(line: bytes, now: datetime) -> dict | None:
 
 
 def read_events(events_file: str | Path, cursor_file: str | Path, baseline: dict | None,
-                *, now: datetime | None = None, max_bytes: int = _MAX_BYTES
+                *, now: datetime | None = None, max_bytes: int = _MAX_BYTES,
+                max_line_bytes: int | None = None, rotation_files: int = 5
                 ) -> tuple[dict | None, bool, dict | None]:
     """Return latest snapshot, any difference from baseline, and proposed cursor.
 
-    The baseline is the last accepted snapshot, not the preceding event. Thus
-    a change followed by a reversal remains visible. Reusing a cursor before
-    committing deliberately replays the same events. Missing/unreadable files,
-    malformed cursors and malformed event lines do not raise. A file identity
-    change, shrinkage, or changed anchor resets the offset to zero.
-
-    The caller must continue polling when a byte budget is exhausted; a valid
-    line larger than the budget is discarded, not interpreted as a fragment.
+    A cursor is committed only after cycle acceptance; without a commit a poll
+    deliberately replays. The total read budget is bounded across rotations.
+    A partial line in the active file remains pending; an incomplete line at a
+    rotated file's end is discarded because it cannot cross file boundaries.
+    Missing files, malformed cursors and malformed lines do not raise.
     """
     if type(max_bytes) is not int or max_bytes < 1:
         raise ValueError("max_bytes must be a positive integer")
+    if max_line_bytes is None:
+        max_line_bytes = max_bytes
+    if type(max_line_bytes) is not int or max_line_bytes < 1:
+        raise ValueError("max_line_bytes must be a positive integer")
+    if type(rotation_files) is not int or not 0 <= rotation_files <= 64:
+        raise ValueError("rotation_files must be between 0 and 64")
     if now is None:
         now = datetime.now(timezone.utc)
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     old = _load_cursor(Path(cursor_file))
     latest, changed = baseline, False
+    path = Path(events_file)
+    paths = [path.with_name(f"{path.name}.{i}") for i in range(rotation_files, 0, -1)] + [path]
+    files = []
     try:
-        with Path(events_file).open("rb") as stream:
-            stat = os.fstat(stream.fileno())
+        for candidate in paths:
+            try:
+                stream = candidate.open("rb")
+                stat = os.fstat(stream.fileno())
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # Do not advance past a retained but unreadable rotation.
+                return baseline, False, None
+            files.append((candidate, stream, stat))
+        if not files:
+            return baseline, False, None
+        # On first use, start with the active file; older rotations predate the
+        # first observed cursor and would otherwise replay arbitrary history.
+        start_index = next((index for index, (candidate, _, _) in enumerate(files)
+                            if candidate == path), len(files) - 1)
+        matched = False
+        if old:
+            for index, (_, stream, stat) in enumerate(files):
+                if old["device"] == stat.st_dev and old["inode"] == stat.st_ino:
+                    start_index, matched = index, True
+                    break
+            if not matched:
+                # The cursor's file is gone. Retained rotations may still hold
+                # unread later data; deletion itself is inherently unrecoverable.
+                start_index = 0
+        oversized = old.get("oversized_lines", 0) if old else 0
+        remaining = max_bytes
+        proposal = None
+        for index in range(start_index, len(files)):
+            candidate, stream, stat = files[index]
             offset, discarding = 0, False
-            if (old and old["device"] == stat.st_dev and old["inode"] == stat.st_ino
-                    and old["offset"] <= stat.st_size
+            if (matched and index == start_index and old["offset"] <= stat.st_size
                     and _anchor(stream, old["offset"]) == old["anchor"]):
                 offset, discarding = old["offset"], old.get("discarding", False)
             stream.seek(offset)
-            remaining = max_bytes
             while remaining:
                 start = stream.tell()
-                line = stream.readline(remaining)
+                # Read one extra byte to distinguish the configured limit from
+                # a valid line exactly at that limit.
+                line = stream.readline(min(remaining, max_line_bytes + 1))
                 if not line:
                     break
                 remaining -= len(line)
-                if not line.endswith(b"\n"):
-                    # A fragment that fits in a fresh budget must be retried,
-                    # even when this poll ran out of space before reaching EOF.
-                    # A full-budget fragment is oversized and is discarded in
-                    # bounded chunks until its terminating newline arrives.
-                    if not discarding and len(line) < max_bytes:
-                        stream.seek(start)
-                    else:
-                        discarding = True
-                    break
                 if discarding:
-                    discarding = False
+                    if line.endswith(b"\n"):
+                        discarding = False
                     continue
+                if len(line) > max_line_bytes or (not line.endswith(b"\n") and len(line) >= max_line_bytes):
+                    oversized += 1
+                    discarding = not line.endswith(b"\n")
+                    continue
+                if not line.endswith(b"\n"):
+                    if candidate == path or remaining == 0:
+                        stream.seek(start)
+                    break
                 snapshot = _event(line, now)
                 if snapshot is not None:
                     latest = snapshot
                     changed |= snapshot != baseline
             offset = stream.tell()
-            cursor = {"version": 1, "device": stat.st_dev, "inode": stat.st_ino,
-                      "offset": offset, "anchor": _anchor(stream, offset),
-                      "discarding": discarding}
-            return latest, changed, cursor
+            proposal = {"version": 1, "device": stat.st_dev, "inode": stat.st_ino,
+                        "offset": offset, "anchor": _anchor(stream, offset),
+                        "discarding": discarding, "oversized_lines": oversized}
+            if not remaining or offset < stat.st_size:
+                break
+        return latest, changed, proposal
     except (OSError, ValueError, OverflowError):
         return baseline, False, None
+    finally:
+        for _, stream, _ in files:
+            stream.close()
 
 
 def commit_cursor(cursor_file: str | Path, cursor: dict | None) -> bool:

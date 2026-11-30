@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 from sys import float_info
 
 from .config import Config
@@ -71,6 +71,39 @@ def _decision_day(row: dict) -> tuple[date | None, str | None]:
     return None, "no_decision_date"
 
 
+def _feature_as_of(value: object) -> tuple[datetime | None, str | None]:
+    """Parse a feature timestamp, interpreting a date as the end of that UTC day."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, "missing"
+    if not isinstance(value, str):
+        return None, "invalid"
+    text = value.strip()
+    try:
+        if len(text) == 10:
+            return datetime.combine(date.fromisoformat(text), time.max, timezone.utc), None
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None, "invalid"
+        return parsed.astimezone(timezone.utc), None
+    except (ValueError, OverflowError):
+        return None, "invalid"
+
+
+def _feature_provenance(row: dict, decision: date | None) -> list[str]:
+    """Check operator-declared availability against the UTC start of decision day."""
+    reasons = []
+    cutoff = datetime.combine(decision, time.min, timezone.utc) if decision else None
+    for feature in ("occupancy", "market"):
+        as_of, error = _feature_as_of(row.get(f"{feature}_as_of"))
+        if error:
+            reasons.append(f"{feature}_as_of_{error}")
+        elif cutoff is None:
+            reasons.append(f"{feature}_as_of_unverifiable_decision")
+        elif as_of >= cutoff:
+            reasons.append(f"{feature}_as_of_not_before_decision")
+    return reasons
+
+
 @dataclass(frozen=True)
 class _Sample:
     decision: date | None
@@ -79,6 +112,7 @@ class _Sample:
     target: float
     baseline: float
     decision_exclusion: str | None = None
+    feature_exclusions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,6 +120,7 @@ class _HistorySamples:
     samples: list[_Sample]
     exclusions: dict[str, int]
     provenance: dict[str, int]
+    feature_provenance: dict[str, int]
     rows_read: int
 
 
@@ -255,6 +290,10 @@ def _history_samples(
     exclusions: dict[str, int] = {}
     provenance = {"no_decision_date": 0, "invalid_decision_date": 0,
                   "decision_after_stay": 0}
+    feature_provenance = {f"{feature}_as_of_{reason}": 0
+                          for feature in ("occupancy", "market")
+                          for reason in ("missing", "invalid", "unverifiable_decision", "not_before_decision")}
+    feature_provenance.update(eligible_rows=0, excluded_rows=0)
 
     def exclude(reason: str) -> None:
         exclusions[reason] = exclusions.get(reason, 0) + 1
@@ -318,10 +357,15 @@ def _history_samples(
         if not math.isfinite(target):
             exclude("non_finite_target")
             continue
-        result.append(_Sample(decision, day, vector, target, baseline, decision_reason))
+        feature_reasons = _feature_provenance(row, decision)
+        for reason in feature_reasons:
+            feature_provenance[reason] += 1
+        feature_provenance["excluded_rows" if feature_reasons else "eligible_rows"] += 1
+        result.append(_Sample(decision, day, vector, target, baseline, decision_reason,
+                              tuple(feature_reasons)))
     result.sort(key=lambda sample: (sample.decision is None, sample.decision or date.min,
                                     sample.stay is None, sample.stay or date.min))
-    return _HistorySamples(result, exclusions, provenance, len(records))
+    return _HistorySamples(result, exclusions, provenance, feature_provenance, len(records))
 
 
 def history_rows(
@@ -375,7 +419,8 @@ def _holdout(
     Primary errors are clamp-aware because production output is clamped. Unclamped
     errors and the market-median baseline are reported separately for comparison.
     """
-    dated = [sample for sample in samples if sample.decision is not None]
+    dated = [sample for sample in samples
+             if sample.decision is not None and not sample.feature_exclusions]
     if not dated:
         return None, "no_decision_dates"
     if len(dated) < _VALIDATION_MIN_HELD + 1:
@@ -460,7 +505,7 @@ def build_model(
              "weights": list(PRIOR_WEIGHTS), "training_rows": 0, "history_rows": 0,
              "l2": l2, "min_training_rows": minimum, "validation": None,
              "validation_status": "unavailable", "validation_reason": None,
-             "exclusions": {}, "provenance": {}, "fallback_reason": None,
+             "exclusions": {}, "provenance": {}, "feature_provenance": {}, "fallback_reason": None,
              "quality": "prior_only"}
     if history_file is None:
         model.update(fallback_reason="history_not_configured",
@@ -475,7 +520,8 @@ def build_model(
         return model
     samples = history.samples
     model.update(history_rows=history.rows_read, training_rows=len(samples),
-                 exclusions=history.exclusions, provenance=history.provenance)
+                 exclusions=history.exclusions, provenance=history.provenance,
+                 feature_provenance=history.feature_provenance)
     if len(samples) < minimum or not samples:
         model.update(fallback_reason="not_enough_valid_history",
                      validation_reason="not_enough_valid_history")
@@ -500,6 +546,10 @@ def build_model(
             validation["excluded_no_decision_date"] = history.provenance["no_decision_date"]
             validation["excluded_invalid_decision_date"] = history.provenance["invalid_decision_date"]
             validation["excluded_decision_after_stay"] = history.provenance["decision_after_stay"]
+            validation["feature_provenance_exclusions"] = {
+                key: sum(key in sample.feature_exclusions for sample in samples if sample.decision is not None)
+                for key in history.feature_provenance if key not in ("eligible_rows", "excluded_rows")
+            }
             gain = {"mae_delta": validation["baseline_mae_log_ratio"] - validation["mae_log_ratio"],
                     "rmse_delta": validation["baseline_rmse_log_ratio"] - validation["rmse_log_ratio"]}
             quality = ("temporally_validated" if gain["mae_delta"] > 0 and gain["rmse_delta"] > 0
@@ -618,8 +668,8 @@ def _residual_band(errors: list[float]) -> dict:
 def backtest(config: Config) -> dict:
     """Compare ridge to market median over successive blocks of decision dates.
 
-    Training outcomes must precede the whole block. Feature provenance is supplied
-    by the operator; in particular future realized occupancy must not be supplied.
+    Training outcomes must precede the whole block. Operator-declared feature
+    availability is checked, but the declarations themselves cannot be verified.
     """
     if config.history_file is None or not config.currency:
         raise ValueError("backtest requires model.history_file and source.currency")
@@ -630,7 +680,8 @@ def backtest(config: Config) -> dict:
     if not isinstance(records, list):
         raise ValueError("history requires an array of rows")
     samples = _history_samples(history, config.currency, config)
-    dated = [s for s in samples.samples if s.decision is not None and s.stay is not None]
+    dated = [s for s in samples.samples
+             if s.decision is not None and s.stay is not None and not s.feature_exclusions]
     days = sorted({s.decision for s in dated})
     minimum = getattr(config, "backtest_min_training_rows", config.min_training_rows)
     requested_folds = getattr(config, "backtest_folds", 5)
@@ -644,10 +695,15 @@ def backtest(config: Config) -> dict:
     report = {"status": "unavailable", "currency": config.currency, "input_rows": len(records),
               "valid_rows": len(samples.samples), "dated_rows": len(dated),
               "exclusions": samples.exclusions, "provenance_exclusions": provenance_exclusions,
-              "provenance": samples.provenance, "configured_folds": requested_folds,
+              "provenance": samples.provenance, "feature_provenance": samples.feature_provenance,
+              "feature_provenance_exclusions": {
+                  key: sum(key in sample.feature_exclusions for sample in samples.samples
+                           if sample.decision is not None)
+                  for key in samples.feature_provenance if key not in ("eligible_rows", "excluded_rows")
+              }, "configured_folds": requested_folds,
               "minimum_training_rows": minimum, "folds": [], "evaluated_rows": 0,
               "unevaluated_dated_rows": len(dated),
-              "feature_provenance_caveat": "Historical features must be known at decision time; future realized occupancy is not permitted."}
+              "feature_provenance_caveat": "Availability timestamps are operator declarations, not independently verified observations; future realized occupancy is not permitted."}
     # Outcomes from a stay on the boundary are not known at its start.
     completed = sorted(s.stay for s in dated)
     if len(completed) < minimum:
